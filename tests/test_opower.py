@@ -419,6 +419,7 @@ async def test_a_failing_usage_tail_keeps_the_cost_reads(monkeypatch: pytest.Mon
             return [{"startTime": "2026-10-02T00:00:00.000-07:00", "endTime": "2026-10-03T00:00:00.000-07:00"}]
 
         monkeypatch.setattr(opower, "_async_get_dated_data", fake_get_dated_data)
+        monkeypatch.setattr(opower, "_async_get_register_streams", _no_register_streams)
 
         result = await opower.async_get_cost_reads(
             _gas_day_account(), AggregateType.DAY, datetime(2026, 10, 1), datetime(2026, 10, 20)
