@@ -325,8 +325,9 @@ class PGE(UtilityBase):
             raise CannotConnect(f"Failed to list accounts: {action.get('error', 'Unknown error')}")
         user_accounts = action["returnValue"]["returnValue"].get("userAccounts")
         if not user_accounts:
-            _LOGGER.debug("No account list in the session cache")
-            return []
+            # A user with a single account still gets a list of one, so an empty list means the
+            # session cache was not filled. Treating it as one account would hide the other accounts.
+            raise CannotConnect("No account list in the session cache")
         return list(dict.fromkeys(account["value"] for account in json.loads(user_accounts)))
 
     async def _async_select_account(self, session: aiohttp.ClientSession, account_number: str) -> None:

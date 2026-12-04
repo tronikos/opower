@@ -1488,6 +1488,9 @@ async def test_pge_action_without_result_raises_cannot_connect(monkeypatch: pyte
         {"state": "ERROR", "error": "boom"},
         {"state": "SUCCESS", "returnValue": None},
         {"state": "SUCCESS", "returnValue": {"returnValue": {"userAccounts": "not json"}}},
+        # The session cache was not filled: seen with a multi-account login, 2026-10-30 and 2026-11-19.
+        {"state": "SUCCESS", "returnValue": {"returnValue": {}}},
+        {"state": "SUCCESS", "returnValue": {"returnValue": {"userAccounts": ""}}},
         aiohttp.ClientError("connection reset"),
     ],
 )
