@@ -5,12 +5,12 @@ import unittest
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiohttp import ClientConnectionError
+from aiohttp import ClientConnectionError, ClientResponseError
 
 from opower import Opower
 from opower.const import USER_AGENT
-from opower.exceptions import CannotConnect, MfaChallenge
-from opower.utilities.evergy import Evergy, EvergyLoginHandler
+from opower.exceptions import CannotConnect, InvalidAuth, MfaChallenge
+from opower.utilities.evergy import Evergy, EvergyLoginHandler, EvergyMfaHandler
 from tests.mock_http import MockResponse
 
 CUSTOM_HTML_TEMPLATE = "customHTMLTemplate"
@@ -308,3 +308,124 @@ class TestEvergyLoginHandler(unittest.IsolatedAsyncioTestCase):
         """A prompt that comes back after "No" fails clearly instead of looping."""
         with self.assertRaises(CannotConnect):
             await self._login([MFA_PROMPT, MFA_PROMPT])
+
+
+class TestEvergyMfaHandler(unittest.IsolatedAsyncioTestCase):
+    """Test detection and completion of Evergy email MFA."""
+
+    def setUp(self) -> None:
+        """Set up the DaVinci handler with an active interaction."""
+        self.session = MagicMock()
+        self.handler = EvergyLoginHandler(self.session)
+        self.handler.auth_data = {"api_root": "https://auth.example", "company_id": "company"}
+        self.handler.id = "mfa-id"
+        self.handler.connectionId = "mfa-connection"
+        self.handler.interactionId = "mfa-interaction"
+
+    async def test_email_mfa_challenge(self) -> None:
+        """The DaVinci passcode field starts an email MFA challenge."""
+        self.session.post.return_value = MockResponse(
+            payload={
+                "id": "mfa-id",
+                "connectionId": "mfa-connection",
+                "interactionId": "mfa-interaction",
+                "capabilityName": CUSTOM_HTML_TEMPLATE,
+                "startUiSubFlow": True,
+                "screen": {"properties": {"customHTML": {"value": "<input name='passcode'>"}}},
+            }
+        )
+        self.handler.id = "previous-id"
+        self.handler.connectionId = "previous-connection"
+        self.handler.interactionId = "previous-interaction"
+
+        with self.assertRaises(MfaChallenge) as challenge:
+            await self.handler.get_new_connection_id()
+
+        mfa = challenge.exception.handler
+        self.assertIsInstance(mfa, EvergyMfaHandler)
+        self.assertEqual(self.handler.id, "mfa-id")
+        self.assertEqual(self.handler.connectionId, "mfa-connection")
+        self.assertEqual(self.handler.interactionId, "mfa-interaction")
+        self.assertEqual(await mfa.async_get_mfa_options(), {})
+
+    async def test_mfa_code_submission(self) -> None:
+        """The trimmed code is sent using the observed DaVinci form payload."""
+        self.session.post.return_value = MockResponse(
+            payload={"id": "success-id", "capabilityName": "returnSuccessResponseWidget", "access_token": "secret"}
+        )
+
+        await self.handler.submit_mfa_code(" 123456\t")
+
+        payload = self.session.post.call_args.kwargs["json"]
+        self.assertEqual(payload["parameters"], {"buttonType": "form-submit", "buttonValue": "NEXT", "passcode": "123456"})
+        self.assertEqual(payload["interactionId"], "mfa-interaction")
+        self.assertEqual(self.handler.access_token, "secret")
+
+    async def test_mfa_invalid_code(self) -> None:
+        """A non-successful response rejects the code."""
+        self.session.post.return_value = MockResponse(payload={"id": "mfa-id", "capabilityName": CUSTOM_HTML_TEMPLATE})
+
+        with self.assertRaises(InvalidAuth):
+            await EvergyMfaHandler(self.handler).async_submit_mfa_code("000000")
+
+    async def test_mfa_submission_error(self) -> None:
+        """The MFA handler exposes the appropriate error when code submission fails."""
+        for label, error, expected in (
+            ("http-400", ClientResponseError(MagicMock(), (), status=400), InvalidAuth),
+            ("http-401", ClientResponseError(MagicMock(), (), status=401), InvalidAuth),
+            ("http-403", ClientResponseError(MagicMock(), (), status=403), InvalidAuth),
+            ("http-500", ClientResponseError(MagicMock(), (), status=500), CannotConnect),
+            ("network", ClientConnectionError(), CannotConnect),
+            ("timeout", TimeoutError(), CannotConnect),
+        ):
+            with self.subTest(error=label):
+                self.session.post.reset_mock()
+                self.session.post.return_value.__aenter__.side_effect = error
+
+                with self.assertRaises(expected) as failure:
+                    await EvergyMfaHandler(self.handler).async_submit_mfa_code("000000")
+
+                self.assertIs(failure.exception.__cause__, error)
+                self.session.post.assert_called_once()
+
+    async def test_mfa_completion(self) -> None:
+        """MFA completion returns token and subdomain for a subsequent login."""
+        handler = MagicMock(spec=EvergyLoginHandler)
+        handler.session = MagicMock()
+        with patch("opower.utilities.evergy._get_opower_credentials", return_value=("jwt", "kcpl")):
+            result = await EvergyMfaHandler(handler).async_submit_mfa_code("123456")
+
+        self.assertEqual(result, {"evergy_opower_token": "jwt", "evergy_subdomain": "kcpl"})
+        handler.submit_mfa_code.assert_awaited_once_with("123456")
+        handler.postprocessing_api.assert_awaited_once()
+
+    async def test_mfa_completion_error(self) -> None:
+        """Both requests after code verification report failures as CannotConnect."""
+        for step in ("postprocessing", "credentials"):
+            for label, error in (
+                ("http-401", ClientResponseError(MagicMock(), (), status=401)),
+                ("network", ClientConnectionError()),
+                ("timeout", TimeoutError()),
+                ("index-error", IndexError()),
+                ("key-error", KeyError()),
+                ("type-error", TypeError()),
+                ("value-error", ValueError()),
+            ):
+                with self.subTest(step=step, error=label):
+                    handler = MagicMock(spec=EvergyLoginHandler)
+                    handler.session = MagicMock()
+                    handler.postprocessing_api.side_effect = error if step == "postprocessing" else None
+
+                    with (
+                        patch("opower.utilities.evergy._get_opower_credentials", side_effect=error) as get_credentials,
+                        self.assertRaises(CannotConnect) as failure,
+                    ):
+                        await EvergyMfaHandler(handler).async_submit_mfa_code("123456")
+
+                    self.assertIs(failure.exception.__cause__, error)
+                    handler.submit_mfa_code.assert_awaited_once_with("123456")
+                    handler.postprocessing_api.assert_awaited_once()
+                    if step == "credentials":
+                        get_credentials.assert_awaited_once_with(handler.session)
+                    else:
+                        get_credentials.assert_not_called()

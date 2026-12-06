@@ -507,8 +507,11 @@ async def _get_opower_credentials(session: aiohttp.ClientSession) -> tuple[str, 
     async with session.get(
         "https://www.evergy.com/api/sso/jwt",
         headers={"User-Agent": USER_AGENT},
+        # Keep the response available so we can report its status if the JWT is missing.
         raise_for_status=False,
     ) as resp:
+        # The header is absent when the session was not established, so do
+        # not index into it blindly.
         token = resp.headers.get("jwt", "").removeprefix("Bearer ")
         if not token:
             raise CannotConnect(f"Failed to parse the Opower bearer token from Evergy (status {resp.status})")
@@ -519,9 +522,12 @@ async def _get_opower_credentials(session: aiohttp.ClientSession) -> tuple[str, 
         headers={"User-Agent": USER_AGENT},
         raise_for_status=True,
     ) as resp:
+        # returned mimetype is nonstandard, so this avoids a ContentTypeError
         data = await resp.json(content_type=None)
+        # shape is: [{"accountNumber": 123456789, "oPowerDomain": "kcpl.opower.com", ...}]
         domain: str = data[0]["oPowerDomain"]
         subdomain = domain.split(".", 1)[0]
+        _LOGGER.debug("detected Evergy subdomain: %s", subdomain)
         if subdomain not in {"kcpk", "kcpl"}:
             _LOGGER.warning("unexpected Evergy subdomain %s, continuing", subdomain)
     return token, subdomain
