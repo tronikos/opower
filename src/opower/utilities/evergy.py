@@ -336,33 +336,38 @@ class EvergyLoginHandler:
             + self.connectionId
             + "/capabilities/customHTMLTemplate"
         )
-        async with self.session.post(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Content-Type": "application/json",
-                "Origin": "https://www.evergy.com",
-            },
-            json={
-                "id": self.id,
-                "interactionId": self.interactionId,
-                "nextEvent": {
-                    "constructType": "skEvent",
+        try:
+            async with self.session.post(
+                url,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Content-Type": "application/json",
+                    "Origin": "https://www.evergy.com",
+                },
+                json={
+                    "id": self.id,
+                    "interactionId": self.interactionId,
+                    "nextEvent": {
+                        "constructType": "skEvent",
+                        "eventName": "continue",
+                        "params": [],
+                        "eventType": "post",
+                        "postProcess": {},
+                    },
+                    "parameters": {
+                        "buttonType": "form-submit",
+                        "buttonValue": "NEXT",
+                        "passcode": code.strip(),
+                    },
                     "eventName": "continue",
-                    "params": [],
-                    "eventType": "post",
-                    "postProcess": {},
                 },
-                "parameters": {
-                    "buttonType": "form-submit",
-                    "buttonValue": "NEXT",
-                    "passcode": code,
-                },
-                "eventName": "continue",
-            },
-            raise_for_status=True,
-        ) as resp:
-            data = await resp.json()
+                raise_for_status=True,
+            ) as resp:
+                data = await resp.json()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            if isinstance(err, aiohttp.ClientResponseError) and err.status in (400, 401, 403):
+                raise InvalidAuth("Evergy MFA verification failed") from err
+            raise CannotConnect("Failed to submit the Evergy MFA code") from err
 
         if data.get("capabilityName") != "returnSuccessResponseWidget" or not data.get("access_token"):
             raise InvalidAuth("Evergy MFA verification failed")
@@ -489,8 +494,11 @@ class EvergyMfaHandler(MfaHandlerBase):
     async def async_submit_mfa_code(self, code: str) -> dict[str, Any]:
         """Verify the code and return credentials for subsequent Opower logins."""
         await self._login.submit_mfa_code(code)
-        await self._login.postprocessing_api()
-        token, subdomain = await _get_opower_credentials(self._login.session)
+        try:
+            await self._login.postprocessing_api()
+            token, subdomain = await _get_opower_credentials(self._login.session)
+        except (aiohttp.ClientError, TimeoutError, IndexError, KeyError, TypeError, ValueError) as err:
+            raise CannotConnect("Failed to complete Evergy login after MFA verification") from err
         return {"evergy_opower_token": token, "evergy_subdomain": subdomain}
 
 
