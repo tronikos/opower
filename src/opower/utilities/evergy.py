@@ -18,19 +18,36 @@ _LOGGER = logging.getLogger(__name__)
 MFA_ENROLLMENT_FIELD = "secure-account-option"
 
 
-def _is_mfa_enrollment_prompt(data: dict[str, Any]) -> bool:
-    """Return True if a davinci reply is the "set up multifactor authentication?" screen."""
+class _DaVinciFormFieldParser(HTMLParser):
+    """Check whether the template has a named form field."""
+
+    def __init__(self, field_name: str) -> None:
+        super().__init__()
+        self.field_name = field_name
+        self.found = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"input", "select", "textarea"} and ("name", self.field_name) in attrs:
+            self.found = True
+
+
+def _has_davinci_form_field(data: dict[str, Any], field_name: str) -> bool:
+    """Check the DaVinci form field list and custom HTML for a field."""
     screen = data.get("screen")
     properties = screen.get("properties") if isinstance(screen, dict) else None
     if not isinstance(properties, dict):
         return False
     form_fields = properties.get("formFieldsList")
     fields = form_fields.get("value") if isinstance(form_fields, dict) else None
-    if isinstance(fields, list) and any(isinstance(f, dict) and f.get("propertyName") == MFA_ENROLLMENT_FIELD for f in fields):
+    if isinstance(fields, list) and any(isinstance(f, dict) and f.get("propertyName") == field_name for f in fields):
         return True
     custom_html = properties.get("customHTML")
     html = custom_html.get("value") if isinstance(custom_html, dict) else None
-    return isinstance(html, str) and f'name="{MFA_ENROLLMENT_FIELD}"' in html
+    if not isinstance(html, str):
+        return False
+    parser = _DaVinciFormFieldParser(field_name)
+    parser.feed(html)
+    return parser.found
 
 
 class EvergyDavinciWidgetParser(HTMLParser):
@@ -243,14 +260,17 @@ class EvergyLoginHandler:
             data = await resp.json()
             self.id = data["id"]
             self.connectionId = data["connectionId"]
-            if _is_mfa_enrollment_prompt(data):
+            if _has_davinci_form_field(data, MFA_ENROLLMENT_FIELD):
                 data = await self.decline_mfa_enrollment()
             if token := data.get("access_token"):
                 _LOGGER.debug("Got access_token from customHTMLTemplate, skipping setCookieWithoutUser")
                 self.access_token = token
                 return True
-            if data.get("capabilityName") == "customHTMLTemplate" and data.get("startUiSubFlow"):
-                # The DaVinci response after submitting the password enters the email-code screen here.
+            if (
+                data.get("capabilityName") == "customHTMLTemplate"
+                and data.get("startUiSubFlow")
+                and _has_davinci_form_field(data, "passcode")
+            ):
                 self.interactionId = data.get("interactionId") or self.interactionId
                 if not all(isinstance(value, str) and value for value in (self.id, self.connectionId, self.interactionId)):
                     raise CannotConnect("Evergy returned incomplete MFA challenge information")
@@ -298,7 +318,7 @@ class EvergyLoginHandler:
             raise_for_status=True,
         ) as resp:
             data: dict[str, Any] = await resp.json()
-            if _is_mfa_enrollment_prompt(data):
+            if _has_davinci_form_field(data, MFA_ENROLLMENT_FIELD):
                 raise CannotConnect("Evergy kept asking to set up multifactor authentication.")
             if new_id := data.get("id"):
                 self.id = new_id

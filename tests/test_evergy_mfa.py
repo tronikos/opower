@@ -40,6 +40,7 @@ async def test_email_mfa_challenge() -> None:
             "interactionId": "mfa-interaction",
             "capabilityName": "customHTMLTemplate",
             "startUiSubFlow": True,
+            "screen": {"properties": {"customHTML": {"value": "<input name='passcode'>"}}},
         }
     )
     handler = EvergyLoginHandler(session)

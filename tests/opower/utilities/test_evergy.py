@@ -155,6 +155,7 @@ class TestEvergySavedLogin(unittest.IsolatedAsyncioTestCase):
                             "interactionId": "mfa-interaction",
                             "capabilityName": CUSTOM_HTML_TEMPLATE,
                             "startUiSubFlow": True,
+                            "screen": {"properties": {"formFieldsList": {"value": [{"propertyName": "passcode"}]}}},
                         }
                     ),
                     MockResponse(
@@ -248,6 +249,25 @@ class TestEvergyLoginHandler(unittest.IsolatedAsyncioTestCase):
     async def test_empty_token_from_custom_html_template_runs_set_cookie_twice(self) -> None:
         """An empty token is not treated as the shorter flow."""
         handler, session = await self._login({"id": "id-2", "connectionId": "connection-2", "access_token": ""})
+        self.assertEqual(handler.access_token, "token-from-set-cookie")
+        self.assertEqual(session.capabilities, [CUSTOM_HTML_TEMPLATE, SET_COOKIE, SET_COOKIE])
+
+    async def test_other_ui_subflow_does_not_start_email_mfa(self) -> None:
+        """A subflow without a passcode field continues through the existing login flow."""
+        handler, session = await self._login(
+            {
+                "id": "id-2",
+                "connectionId": "connection-2",
+                "capabilityName": CUSTOM_HTML_TEMPLATE,
+                "startUiSubFlow": True,
+                "screen": {
+                    "properties": {
+                        "formFieldsList": {"value": [{"propertyName": "profile-name"}]},
+                        "customHTML": {"value": '<input name="profile-name" data-name="passcode">'},
+                    },
+                },
+            }
+        )
         self.assertEqual(handler.access_token, "token-from-set-cookie")
         self.assertEqual(session.capabilities, [CUSTOM_HTML_TEMPLATE, SET_COOKIE, SET_COOKIE])
 
