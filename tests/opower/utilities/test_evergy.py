@@ -3,13 +3,20 @@
 import json
 import unittest
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from opower.exceptions import CannotConnect
+from aiohttp import ClientConnectionError
+
+from opower import Opower
+from opower.const import USER_AGENT
+from opower.exceptions import CannotConnect, MfaChallenge
 from opower.utilities.evergy import Evergy, EvergyLoginHandler
+from tests.mock_http import MockResponse
 
 CUSTOM_HTML_TEMPLATE = "customHTMLTemplate"
 SET_COOKIE = "setCookieWithoutUser"
+CUSTOMERS_URL = "https://kcpl.opower.com/ei/edge/apis/multi-account-v1/cws/kcpl/customers"
+SAVED_LOGIN = {"evergy_opower_token": "saved-jwt", "evergy_subdomain": "kcpl"}
 
 # Trimmed from the screen Evergy shows after the password when MFA is not set up.
 MFA_PROMPT: dict[str, Any] = {
@@ -93,6 +100,113 @@ class TestEvergy(unittest.TestCase):
     def test_timezone(self) -> None:
         """Test timezone."""
         self.assertEqual("America/Chicago", Evergy().timezone())
+
+
+class TestEvergySavedLogin(unittest.IsolatedAsyncioTestCase):
+    """Exercise the saved credentials through the Home Assistant login entry point."""
+
+    async def test_valid_saved_token(self) -> None:
+        """Reuse the existing token and subdomain after Opower accepts them."""
+        session = MagicMock()
+        session.get.return_value = MockResponse(payload={"customers": []})
+        api = Opower(session, "Evergy", "user", "pw", login_data=SAVED_LOGIN)
+
+        await api.async_login()
+
+        self.assertEqual(api.utility.subdomain(), "kcpl")
+        session.get.assert_called_once_with(
+            CUSTOMERS_URL,
+            params={"offset": "0", "batchSize": "100", "addressFilter": ""},
+            headers={"User-Agent": USER_AGENT, "authorization": "Bearer saved-jwt"},
+            allow_redirects=False,
+            raise_for_status=False,
+        )
+        session.post.assert_not_called()
+
+    async def test_rejected_saved_token_starts_email_mfa(self) -> None:
+        """Run DaVinci after the token is rejected and use the new challenge to submit a code."""
+        for status in (401, 403):
+            with self.subTest(status=status):
+                session = MagicMock()
+                session.get.side_effect = [
+                    MockResponse(status=status),
+                    MockResponse(
+                        text='<div class="davinci-widget-wrapper" data-davinci-company-id="company" '
+                        'data-davinci-api-root="https://auth.example.com" data-davinci-sk-api-key="key" '
+                        'data-davinci-policy-id="policy" data-davinci-post-processing-api="/postprocess" '
+                        'data-davinci-datasource-item-id="source"></div>'
+                    ),
+                    MockResponse(payload={"access_token": "sdk-token"}),
+                    MockResponse(
+                        payload={"id": "start", "connectionId": "initial", "interactionId": "initial", "flowId": "flow"}
+                    ),
+                    MagicMock(
+                        __aenter__=AsyncMock(return_value=MagicMock(headers={"jwt": "Bearer new-jwt"})),
+                    ),
+                    MockResponse(payload=[{"oPowerDomain": "kcpl.opower.com"}]),
+                ]
+                session.post.side_effect = [
+                    MockResponse(payload={"id": "form"}),
+                    MockResponse(payload={"id": "after-password", "flowId": "flow"}),
+                    MockResponse(
+                        payload={
+                            "id": "mfa-id",
+                            "connectionId": "mfa-connection",
+                            "interactionId": "mfa-interaction",
+                            "capabilityName": CUSTOM_HTML_TEMPLATE,
+                            "startUiSubFlow": True,
+                        }
+                    ),
+                    MockResponse(
+                        payload={"id": "done", "capabilityName": "returnSuccessResponseWidget", "access_token": "fresh"}
+                    ),
+                    MockResponse(),
+                ]
+                api = Opower(session, "Evergy", "user", "pw", login_data=SAVED_LOGIN)
+
+                with self.assertRaises(MfaChallenge) as challenge:
+                    await api.async_login()
+
+                posts = session.post.call_args_list
+                self.assertEqual(len(posts), 3)
+                self.assertEqual(json.loads(posts[-1].kwargs["data"])["id"], "after-password")
+                mfa = challenge.exception.handler
+                self.assertEqual(await mfa.async_get_mfa_options(), {})
+                self.assertEqual(
+                    await mfa.async_submit_mfa_code("123456"),
+                    {"evergy_opower_token": "new-jwt", "evergy_subdomain": "kcpl"},
+                )
+                submit = session.post.call_args_list[3]
+                self.assertIn("/connections/mfa-connection/", submit.args[0])
+                self.assertEqual(submit.kwargs["json"]["id"], "mfa-id")
+                self.assertEqual(submit.kwargs["json"]["interactionId"], "mfa-interaction")
+
+    async def test_token_check_failure_does_not_start_mfa(self) -> None:
+        """Keep HTTP and network failures retryable without sending an MFA email."""
+        for failure in (MockResponse(status=429), MockResponse(status=503), ClientConnectionError(), TimeoutError()):
+            with self.subTest(failure=failure):
+                session = MagicMock()
+                session.get.side_effect = [failure]
+                api = Opower(session, "Evergy", "user", "pw", login_data=SAVED_LOGIN)
+
+                with self.assertRaises(CannotConnect):
+                    await api.async_login()
+
+                session.get.assert_called_once()
+                session.post.assert_not_called()
+
+    async def test_missing_saved_subdomain_starts_fresh_login(self) -> None:
+        """Incomplete saved data can be recovered through a new login."""
+        session = MagicMock()
+        with (
+            patch.object(EvergyLoginHandler, "login", new_callable=AsyncMock) as login,
+            patch("opower.utilities.evergy._get_opower_credentials", return_value=("new-jwt", "kcpl")),
+        ):
+            result = await Evergy().async_login(session, "user", "pw", {"evergy_opower_token": "saved-jwt"})
+
+        self.assertEqual(result, "new-jwt")
+        login.assert_awaited_once_with("user", "pw")
+        session.get.assert_not_called()
 
 
 class TestEvergyLoginHandler(unittest.IsolatedAsyncioTestCase):

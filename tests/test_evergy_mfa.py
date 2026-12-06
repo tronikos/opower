@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from opower.exceptions import InvalidAuth, MfaChallenge
-from opower.utilities.evergy import Evergy, EvergyLoginHandler, EvergyMfaHandler
+from opower.utilities.evergy import EvergyLoginHandler, EvergyMfaHandler
 
 
 class FakeResponse:
@@ -110,20 +110,6 @@ async def test_mfa_completion() -> None:
     assert result == {"evergy_opower_token": "jwt", "evergy_subdomain": "kcpl"}
     handler.submit_mfa_code.assert_awaited_once_with("123456")
     handler.postprocessing_api.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_login_with_saved_mfa_data() -> None:
-    """A previously completed MFA flow does not trigger another challenge."""
-    utility = Evergy()
-    token = await utility.async_login(
-        MagicMock(),
-        "user",
-        "password",
-        {"evergy_opower_token": "jwt", "evergy_subdomain": "kcpl"},
-    )
-    assert token == "jwt"  # noqa: S105
-    assert utility.subdomain() == "kcpl"
 
 
 @pytest.mark.asyncio

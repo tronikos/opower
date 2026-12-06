@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from html.parser import HTMLParser
 from typing import Any
 
@@ -249,7 +250,10 @@ class EvergyLoginHandler:
                 self.access_token = token
                 return True
             if data.get("capabilityName") == "customHTMLTemplate" and data.get("startUiSubFlow"):
-                self.interactionId = data.get("interactionId", self.interactionId)
+                # The DaVinci response after submitting the password enters the email-code screen here.
+                self.interactionId = data.get("interactionId") or self.interactionId
+                if not all(isinstance(value, str) and value for value in (self.id, self.connectionId, self.interactionId)):
+                    raise CannotConnect("Evergy returned incomplete MFA challenge information")
                 raise MfaChallenge("Evergy email MFA required", EvergyMfaHandler(self))
             return False
 
@@ -527,10 +531,31 @@ class Evergy(UtilityBase):
         login_data: dict[str, Any],
     ) -> str:
         """Evergy log-in flow with davinci widget."""
-        if isinstance(token := login_data.get("evergy_opower_token"), str) and token:
-            self._subdomain = login_data["evergy_subdomain"]
-            return token
+        token = login_data.get("evergy_opower_token")
+        subdomain = login_data.get("evergy_subdomain")
+        if isinstance(token, str) and token and isinstance(subdomain, str) and re.fullmatch(r"[a-z0-9-]+", subdomain):
+            # Use the same authenticated endpoint as Opower.async_get_accounts.
+            url = f"https://{subdomain}.opower.com/ei/edge/apis/multi-account-v1/cws/{subdomain}/customers"
+            async with session.get(
+                url,
+                params={"offset": "0", "batchSize": "100", "addressFilter": ""},
+                headers={"User-Agent": USER_AGENT, "authorization": f"Bearer {token}"},
+                allow_redirects=False,
+                raise_for_status=False,
+            ) as resp:
+                if resp.status == 200:
+                    try:
+                        data = await resp.json()
+                    except ValueError as err:
+                        raise CannotConnect("Invalid Opower customers response") from err
+                    if not isinstance(data, dict) or not isinstance(data.get("customers"), list):
+                        raise CannotConnect("Invalid Opower customers response")
+                    self._subdomain = subdomain
+                    return token
+                if resp.status not in (401, 403):
+                    raise CannotConnect(f"Failed to validate the Evergy Opower token (status {resp.status})")
 
+        # A fresh DaVinci login starts email MFA and provides a live challenge to the caller.
         login_evergy = EvergyLoginHandler(session)
         await login_evergy.login(username, password)
         token, self._subdomain = await _get_opower_credentials(session)
