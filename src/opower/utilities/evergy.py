@@ -266,6 +266,7 @@ class EvergyLoginHandler:
                 _LOGGER.debug("Got access_token from customHTMLTemplate, skipping setCookieWithoutUser")
                 self.access_token = token
                 return True
+            # After password submission, DaVinci's email code form response (customHTMLTemplate) had startUiSubFlow.
             if (
                 data.get("capabilityName") == "customHTMLTemplate"
                 and data.get("startUiSubFlow")
