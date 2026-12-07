@@ -365,14 +365,19 @@ class EvergyLoginHandler:
                 raise_for_status=True,
             ) as resp:
                 data = await resp.json()
-        except (aiohttp.ClientError, TimeoutError) as err:
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as err:
             if isinstance(err, aiohttp.ClientResponseError) and err.status in (400, 401, 403):
                 raise InvalidAuth("Evergy MFA verification failed") from err
             raise CannotConnect("Failed to submit the Evergy MFA code") from err
 
+        if not isinstance(data, dict):
+            raise CannotConnect("Evergy returned a non-object MFA response")
         if data.get("capabilityName") != "returnSuccessResponseWidget" or not data.get("access_token"):
             raise InvalidAuth("Evergy MFA verification failed")
-        self.id = data["id"]
+        response_id = data.get("id")
+        if not isinstance(response_id, str) or not response_id.strip():
+            raise CannotConnect("Evergy returned an invalid MFA response ID")
+        self.id = response_id
         self.connectionId = data.get("connectionId", self.connectionId)
         self.access_token = data["access_token"]
 

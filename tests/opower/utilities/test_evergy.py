@@ -368,6 +368,33 @@ class TestEvergyMfaHandler(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(InvalidAuth):
             await EvergyMfaHandler(self.handler).async_submit_mfa_code("000000")
 
+    async def test_mfa_malformed_json(self) -> None:
+        """A malformed JSON response is a connection failure."""
+        self.session.post.return_value = MockResponse(raw_json="{")
+
+        with self.assertRaises(CannotConnect):
+            await EvergyMfaHandler(self.handler).async_submit_mfa_code("123456")
+
+    async def test_mfa_non_object_json(self) -> None:
+        """A JSON response must be an object."""
+        for raw_json in ("[]", "null", '"success"', "123", "true"):
+            with self.subTest(raw_json=raw_json):
+                self.session.post.return_value = MockResponse(raw_json=raw_json)
+
+                with self.assertRaises(CannotConnect):
+                    await EvergyMfaHandler(self.handler).async_submit_mfa_code("123456")
+
+    async def test_mfa_success_requires_valid_id(self) -> None:
+        """A success response needs a non-blank string ID."""
+        for id_field in ({}, {"id": None}, {"id": ""}, {"id": " "}, {"id": 123}):
+            with self.subTest(id_field=id_field):
+                self.session.post.return_value = MockResponse(
+                    payload={"capabilityName": "returnSuccessResponseWidget", "access_token": "secret", **id_field}
+                )
+
+                with self.assertRaises(CannotConnect):
+                    await EvergyMfaHandler(self.handler).async_submit_mfa_code("123456")
+
     async def test_mfa_submission_error(self) -> None:
         """The MFA handler exposes the appropriate error when code submission fails."""
         for label, error, expected in (
