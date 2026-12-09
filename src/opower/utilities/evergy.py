@@ -17,6 +17,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 MFA_ENROLLMENT_FIELD = "secure-account-option"
+_OPOWER_SUBDOMAIN_PATTERN = re.compile(r"[a-z0-9-]+")
 
 
 class _DaVinciFormFieldParser(HTMLParser):
@@ -345,6 +346,7 @@ class EvergyLoginHandler:
             + self.connectionId
             + "/capabilities/customHTMLTemplate"
         )
+        _LOGGER.debug("Submitting Evergy MFA code to DaVinci")
         try:
             async with self.session.post(
                 url,
@@ -378,6 +380,9 @@ class EvergyLoginHandler:
                         error_data = await resp.json()
                         if isinstance(error_data, dict):
                             self._update_mfa_ids(error_data)
+                            capability_name = error_data.get("capabilityName")
+                            if isinstance(capability_name, str):
+                                _LOGGER.debug("Evergy MFA verification failed (capabilityName=%r)", capability_name)
                 if not resp.ok:
                     resp.raise_for_status()
                 data = await resp.json()
@@ -389,7 +394,10 @@ class EvergyLoginHandler:
         if not isinstance(data, dict):
             raise CannotConnect("Evergy returned a non-object MFA response")
         self._update_mfa_ids(data)
-        if data.get("capabilityName") != "returnSuccessResponseWidget":
+        capability_name = data.get("capabilityName")
+        if capability_name != "returnSuccessResponseWidget":
+            if isinstance(capability_name, str):
+                _LOGGER.debug("Evergy MFA verification failed (capabilityName=%r)", capability_name)
             raise InvalidAuth("Evergy MFA verification failed")
         access_token = data.get("access_token")
         if not isinstance(access_token, str) or not access_token:
@@ -549,8 +557,12 @@ async def _get_opower_credentials(session: aiohttp.ClientSession) -> tuple[str, 
         # returned mimetype is nonstandard, so this avoids a ContentTypeError
         data = await resp.json(content_type=None)
         # shape is: [{"accountNumber": 123456789, "oPowerDomain": "kcpl.opower.com", ...}]
-        domain: str = data[0]["oPowerDomain"]
+        domain = data[0]["oPowerDomain"]
+        if not isinstance(domain, str):
+            raise CannotConnect("Evergy returned an invalid Opower domain")
         subdomain = domain.split(".", 1)[0]
+        if not _OPOWER_SUBDOMAIN_PATTERN.fullmatch(subdomain):
+            raise CannotConnect("Evergy returned an invalid Opower domain")
         _LOGGER.debug("detected Evergy subdomain: %s", subdomain)
         if subdomain not in {"kcpk", "kcpl"}:
             _LOGGER.warning("unexpected Evergy subdomain %s, continuing", subdomain)
@@ -591,7 +603,7 @@ class Evergy(UtilityBase):
         """Evergy log-in flow with davinci widget."""
         token = login_data.get("evergy_opower_token")
         subdomain = login_data.get("evergy_subdomain")
-        if isinstance(token, str) and token and isinstance(subdomain, str) and re.fullmatch(r"[a-z0-9-]+", subdomain):
+        if isinstance(token, str) and token and isinstance(subdomain, str) and _OPOWER_SUBDOMAIN_PATTERN.fullmatch(subdomain):
             # Use the same authenticated endpoint as Opower.async_get_accounts.
             url = f"https://{subdomain}.opower.com/ei/edge/apis/multi-account-v1/cws/{subdomain}/customers"
             async with session.get(
@@ -604,7 +616,7 @@ class Evergy(UtilityBase):
                 if resp.status == 200:
                     try:
                         data = await resp.json()
-                    except ValueError as err:
+                    except (ValueError, aiohttp.ContentTypeError) as err:
                         raise CannotConnect("Invalid Opower customers response") from err
                     if not isinstance(data, dict) or not isinstance(data.get("customers"), list):
                         raise CannotConnect("Invalid Opower customers response")

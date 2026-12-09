@@ -196,6 +196,28 @@ class TestEvergySavedLogin(unittest.IsolatedAsyncioTestCase):
                 session.get.assert_called_once()
                 session.post.assert_not_called()
 
+    async def test_invalid_customers_response_does_not_start_mfa(self) -> None:
+        """An invalid HTTP 200 response is a connection error even when MFA is allowed."""
+        for label, response in (
+            ("non-json", MockResponse(content_type="text/html")),
+            ("malformed-json", MockResponse(raw_json="{")),
+            ("non-object", MockResponse(payload=[])),
+            ("missing-customers", MockResponse(payload={})),
+            ("invalid-customers", MockResponse(payload={"customers": {}})),
+        ):
+            with self.subTest(response=label):
+                session = MagicMock()
+                session.get.return_value = response
+                utility = Evergy()
+
+                with self.assertRaisesRegex(CannotConnect, "Invalid Opower customers response"):
+                    await utility.async_login(session, "user", "pw", SAVED_LOGIN)
+
+                session.get.assert_called_once()
+                session.post.assert_not_called()
+                with self.assertRaises(CannotConnect):
+                    utility.subdomain()
+
     async def test_missing_saved_subdomain_starts_fresh_login(self) -> None:
         """Incomplete saved data can be recovered through a new login."""
         session = MagicMock()
@@ -392,6 +414,35 @@ class TestEvergyMfaHandler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retry.kwargs["json"]["interactionId"], "retry-interaction")
         self.assertEqual(retry.kwargs["json"]["parameters"]["passcode"], "123456")
 
+    async def test_mfa_rejection_logs_capability_without_secrets(self) -> None:
+        """Report the capability for both JSON form failures and HTTP auth failures."""
+        for status in (200, 400):
+            with self.subTest(status=status):
+                response = MockResponse(
+                    status=status,
+                    payload={
+                        "capabilityName": CUSTOM_HTML_TEMPLATE,
+                        "access_token": "private-token",
+                        "message": "private-response-message",
+                    },
+                )
+                self.session.post.return_value = response
+                error = ClientResponseError(MagicMock(), (), status=status)
+
+                with (
+                    patch.object(response, "raise_for_status", side_effect=error, create=True),
+                    self.assertLogs("opower.utilities.evergy", level="DEBUG") as logs,
+                    self.assertRaises(InvalidAuth),
+                ):
+                    await self.handler.submit_mfa_code("123456")
+
+                log = "\n".join(logs.output)
+                self.assertIn("Submitting Evergy MFA code to DaVinci", log)
+                self.assertIn(f"capabilityName={CUSTOM_HTML_TEMPLATE!r}", log)
+                self.assertNotIn("123456", log)
+                self.assertNotIn("private-token", log)
+                self.assertNotIn("private-response-message", log)
+
     async def test_mfa_ignores_invalid_ids(self) -> None:
         """Invalid replacement IDs leave the active interaction intact."""
         for invalid in (None, "", " \t", 123):
@@ -500,6 +551,21 @@ class TestEvergyMfaHandler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"evergy_opower_token": "jwt", "evergy_subdomain": "kcpl"})
         handler.submit_mfa_code.assert_awaited_once_with("123456")
         handler.postprocessing_api.assert_awaited_once()
+
+    async def test_mfa_completion_rejects_invalid_opower_domains(self) -> None:
+        """MFA completion must return a subdomain that can be used from saved login data."""
+        for domain in (None, 123, "", ".opower.com", "KCPL.opower.com", "bad_domain.opower.com"):
+            with self.subTest(domain=domain):
+                jwt_response = MagicMock(headers={"jwt": "Bearer mock-jwt"})
+                jwt_response.__aenter__.return_value = jwt_response
+                self.session.get.side_effect = [jwt_response, MockResponse(payload=[{"oPowerDomain": domain}])]
+
+                with (
+                    patch.object(self.handler, "submit_mfa_code", new_callable=AsyncMock),
+                    patch.object(self.handler, "postprocessing_api", new_callable=AsyncMock),
+                    self.assertRaisesRegex(CannotConnect, "invalid Opower domain"),
+                ):
+                    await EvergyMfaHandler(self.handler).async_submit_mfa_code("123456")
 
     async def test_mfa_completion_error(self) -> None:
         """Both requests after code verification report failures as CannotConnect."""
