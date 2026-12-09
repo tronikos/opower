@@ -362,11 +362,74 @@ class TestEvergyMfaHandler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.handler.access_token, "secret")
 
     async def test_mfa_invalid_code(self) -> None:
-        """A non-successful response rejects the code."""
-        self.session.post.return_value = MockResponse(payload={"id": "mfa-id", "capabilityName": CUSTOM_HTML_TEMPLATE})
+        """A rejected code updates the IDs used when the same handler retries."""
+        self.session.post.side_effect = [
+            MockResponse(
+                payload={
+                    "id": "retry-id",
+                    "connectionId": "retry-connection",
+                    "interactionId": "retry-interaction",
+                    "capabilityName": CUSTOM_HTML_TEMPLATE,
+                }
+            ),
+            MockResponse(payload={"capabilityName": "returnSuccessResponseWidget", "access_token": "secret"}),
+        ]
+        mfa = EvergyMfaHandler(self.handler)
 
         with self.assertRaises(InvalidAuth):
-            await EvergyMfaHandler(self.handler).async_submit_mfa_code("000000")
+            await mfa.async_submit_mfa_code("000000")
+
+        with (
+            patch.object(self.handler, "postprocessing_api", new_callable=AsyncMock),
+            patch("opower.utilities.evergy._get_opower_credentials", return_value=("jwt", "kcpl")),
+        ):
+            await mfa.async_submit_mfa_code("123456")
+
+        self.assertEqual(self.session.post.call_count, 2)
+        retry = self.session.post.call_args
+        self.assertTrue(retry.args[0].endswith(f"/retry-connection/capabilities/{CUSTOM_HTML_TEMPLATE}"))
+        self.assertEqual(retry.kwargs["json"]["id"], "retry-id")
+        self.assertEqual(retry.kwargs["json"]["interactionId"], "retry-interaction")
+        self.assertEqual(retry.kwargs["json"]["parameters"]["passcode"], "123456")
+
+    async def test_mfa_ignores_invalid_ids(self) -> None:
+        """Invalid replacement IDs leave the active interaction intact."""
+        for invalid in (None, "", " \t", 123):
+            with self.subTest(invalid=invalid):
+                self.session.post.return_value = MockResponse(
+                    payload={
+                        "capabilityName": CUSTOM_HTML_TEMPLATE,
+                        "id": invalid,
+                        "connectionId": invalid,
+                        "interactionId": invalid,
+                    }
+                )
+
+                with self.assertRaises(InvalidAuth):
+                    await self.handler.submit_mfa_code("000000")
+
+                self.assertEqual(self.handler.id, "mfa-id")
+                self.assertEqual(self.handler.connectionId, "mfa-connection")
+                self.assertEqual(self.handler.interactionId, "mfa-interaction")
+
+    async def test_mfa_http_rejection_updates_ids(self) -> None:
+        """HTTP auth errors can carry replacement IDs or an unreadable body."""
+        for status, response in (
+            (400, MockResponse(status=400, payload={"connectionId": "retry-connection"})),
+            (401, MockResponse(status=401, raw_json="{")),
+            (403, MockResponse(status=403, content_type="text/html")),
+        ):
+            with self.subTest(status=status):
+                self.session.post.return_value = response
+                error = ClientResponseError(MagicMock(), (), status=status)
+                with (
+                    patch.object(response, "raise_for_status", side_effect=error, create=True),
+                    self.assertRaises(InvalidAuth) as failure,
+                ):
+                    await self.handler.submit_mfa_code("000000")
+
+                self.assertIs(failure.exception.__cause__, error)
+                self.assertEqual(self.handler.connectionId, "retry-connection")
 
     async def test_mfa_malformed_json(self) -> None:
         """A malformed JSON response is a connection failure."""
@@ -384,16 +447,28 @@ class TestEvergyMfaHandler(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(CannotConnect):
                     await EvergyMfaHandler(self.handler).async_submit_mfa_code("123456")
 
-    async def test_mfa_success_requires_valid_id(self) -> None:
-        """A success response needs a non-blank string ID."""
-        for id_field in ({}, {"id": None}, {"id": ""}, {"id": " "}, {"id": 123}):
-            with self.subTest(id_field=id_field):
+    async def test_mfa_success_without_id(self) -> None:
+        """A success response can contain a token without replacing the IDs."""
+        self.session.post.return_value = MockResponse(
+            payload={"capabilityName": "returnSuccessResponseWidget", "access_token": "secret", "connectionId": None}
+        )
+
+        await self.handler.submit_mfa_code("123456")
+
+        self.assertEqual(self.handler.access_token, "secret")
+        self.assertEqual(self.handler.id, "mfa-id")
+        self.assertEqual(self.handler.connectionId, "mfa-connection")
+
+    async def test_mfa_success_requires_valid_access_token(self) -> None:
+        """A success response requires a non-empty string token."""
+        for token_field in ({}, {"access_token": None}, {"access_token": ""}, {"access_token": 123}):
+            with self.subTest(token_field=token_field):
                 self.session.post.return_value = MockResponse(
-                    payload={"capabilityName": "returnSuccessResponseWidget", "access_token": "secret", **id_field}
+                    payload={"capabilityName": "returnSuccessResponseWidget", **token_field}
                 )
 
                 with self.assertRaises(CannotConnect):
-                    await EvergyMfaHandler(self.handler).async_submit_mfa_code("123456")
+                    await self.handler.submit_mfa_code("123456")
 
     async def test_mfa_submission_error(self) -> None:
         """The MFA handler exposes the appropriate error when code submission fails."""
@@ -456,3 +531,27 @@ class TestEvergyMfaHandler(unittest.IsolatedAsyncioTestCase):
                         get_credentials.assert_awaited_once_with(handler.session)
                     else:
                         get_credentials.assert_not_called()
+
+    async def test_mfa_completion_retry(self) -> None:
+        """Retry either post-MFA failure without sending a second code."""
+        for step in ("postprocessing", "credentials"):
+            with self.subTest(step=step):
+                handler = MagicMock(spec=EvergyLoginHandler)
+                handler.session = MagicMock()
+                mfa = EvergyMfaHandler(handler)
+                error = CannotConnect("Temporary Evergy failure")
+                if step == "postprocessing":
+                    handler.postprocessing_api.side_effect = [error, None]
+                credentials = ("jwt", "kcpl")
+
+                with patch("opower.utilities.evergy._get_opower_credentials", return_value=credentials) as get_credentials:
+                    if step == "credentials":
+                        get_credentials.side_effect = [error, credentials]
+                    with self.assertRaises(CannotConnect):
+                        await mfa.async_submit_mfa_code("123456")
+                    result = await mfa.async_submit_mfa_code("123456")
+
+                self.assertEqual(result, {"evergy_opower_token": "jwt", "evergy_subdomain": "kcpl"})
+                handler.submit_mfa_code.assert_awaited_once_with("123456")
+                self.assertEqual(handler.postprocessing_api.await_count, 2)
+                self.assertEqual(get_credentials.await_count, 1 if step == "postprocessing" else 2)

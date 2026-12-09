@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from contextlib import suppress
 from html.parser import HTMLParser
 from typing import Any
 
@@ -327,6 +328,13 @@ class EvergyLoginHandler:
                 self.connectionId = new_connection_id
             return data
 
+    def _update_mfa_ids(self, data: dict[str, Any]) -> None:
+        """Keep the current IDs unless DaVinci returns valid replacements."""
+        for field in ("id", "connectionId", "interactionId"):
+            value = data.get(field)
+            if isinstance(value, str) and value.strip():
+                setattr(self, field, value)
+
     async def submit_mfa_code(self, code: str) -> None:
         """Submit the email verification code to the active DaVinci flow."""
         url = (
@@ -362,8 +370,16 @@ class EvergyLoginHandler:
                     },
                     "eventName": "continue",
                 },
-                raise_for_status=True,
+                raise_for_status=False,
             ) as resp:
+                if resp.status in (400, 401, 403):
+                    # The rejection can include updated IDs for the next submission.
+                    with suppress(aiohttp.ClientError, TimeoutError, ValueError):
+                        error_data = await resp.json()
+                        if isinstance(error_data, dict):
+                            self._update_mfa_ids(error_data)
+                if not resp.ok:
+                    resp.raise_for_status()
                 data = await resp.json()
         except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as err:
             if isinstance(err, aiohttp.ClientResponseError) and err.status in (400, 401, 403):
@@ -372,14 +388,13 @@ class EvergyLoginHandler:
 
         if not isinstance(data, dict):
             raise CannotConnect("Evergy returned a non-object MFA response")
-        if data.get("capabilityName") != "returnSuccessResponseWidget" or not data.get("access_token"):
+        self._update_mfa_ids(data)
+        if data.get("capabilityName") != "returnSuccessResponseWidget":
             raise InvalidAuth("Evergy MFA verification failed")
-        response_id = data.get("id")
-        if not isinstance(response_id, str) or not response_id.strip():
-            raise CannotConnect("Evergy returned an invalid MFA response ID")
-        self.id = response_id
-        self.connectionId = data.get("connectionId", self.connectionId)
-        self.access_token = data["access_token"]
+        access_token = data.get("access_token")
+        if not isinstance(access_token, str) or not access_token:
+            raise CannotConnect("Evergy returned an invalid MFA access token")
+        self.access_token = access_token
 
     async def get_new_connection_cookie(self) -> None:
         """Set complete to generate cookie."""
@@ -489,6 +504,7 @@ class EvergyMfaHandler(MfaHandlerBase):
     def __init__(self, login: EvergyLoginHandler) -> None:
         """Initialize the Evergy MFA handler."""
         self._login = login
+        self._code_verified = False
 
     async def async_get_mfa_options(self) -> dict[str, str]:
         """Evergy already sent the code; no delivery method selection is needed."""
@@ -499,7 +515,9 @@ class EvergyMfaHandler(MfaHandlerBase):
 
     async def async_submit_mfa_code(self, code: str) -> dict[str, Any]:
         """Verify the code and return credentials for subsequent Opower logins."""
-        await self._login.submit_mfa_code(code)
+        if not self._code_verified:
+            await self._login.submit_mfa_code(code)
+            self._code_verified = True
         try:
             await self._login.postprocessing_api()
             token, subdomain = await _get_opower_credentials(self._login.session)
