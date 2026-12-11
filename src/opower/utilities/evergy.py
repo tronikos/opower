@@ -680,6 +680,9 @@ async def _get_opower_jwt(session: aiohttp.ClientSession) -> str:
             message = f"Failed to parse the Opower bearer token from Evergy (status {resp.status})"
             if resp.status in (200, 401, 403) or 300 <= resp.status < 400:
                 raise _EvergySessionUnavailable(message)
+            # Evergy can report a missing session as a server error from this endpoint.
+            if resp.status == 500 and re.search(r"\bsessionValid\b", await resp.text(errors="replace")):
+                raise _EvergySessionUnavailable(message)
             raise CannotConnect(message)
         return token
 

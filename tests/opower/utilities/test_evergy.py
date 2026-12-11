@@ -121,8 +121,8 @@ REMEMBERED_LOGIN = {
 }
 
 
-def _jwt_response(token: str, status: int = 200) -> MagicMock:
-    response = MagicMock(status=status, headers={"jwt": f"Bearer {token}"})
+def _jwt_response(token: str, status: int = 200, *, body: str = "") -> MagicMock:
+    response = MagicMock(status=status, headers={"jwt": f"Bearer {token}"}, text=AsyncMock(return_value=body))
     response.__aenter__.return_value = response
     return response
 
@@ -140,7 +140,7 @@ class TestEvergySavedLogin(unittest.IsolatedAsyncioTestCase):
         session = MagicMock()
         session.cookie_jar = CookieJar()
         session.get.side_effect = [
-            _jwt_response("", 401),
+            _jwt_response("", 500, body='{"Message":"Value cannot be null. Parameter name: sessionValid"}'),
             MockResponse(
                 text='<div class="davinci-widget-wrapper" data-davinci-company-id="company" '
                 'data-davinci-api-root="https://auth.pingone.com/v1" data-davinci-sk-api-key="key" '
@@ -392,11 +392,26 @@ class TestEvergySavedLogin(unittest.IsolatedAsyncioTestCase):
         for login_data in (SAVED_LOGIN, {**REMEMBERED_LOGIN, "evergy_remembered_cookie_expires": str(self.now)}):
             with self.subTest(has_cookie="extended_session_cookie" in login_data):
                 session = MagicMock()
-                session.get.return_value = _jwt_response("", 302)
+                session.get.return_value = _jwt_response("", 500, body='{"sessionValid":false}')
                 api = Opower(session, "Evergy", "user", "pw", login_data=login_data)
 
                 with self.assertRaisesRegex(InvalidAuth, "reauthentication required"):
                     await api.async_login(allow_mfa=False)
+                self.assertEqual([call.args[0] for call in session.get.call_args_list], [JWT_URL])
+                session.post.assert_not_called()
+
+    async def test_restart_with_generic_jwt_error_remains_retryable(self) -> None:
+        """A generic 500 from the session probe should not start DaVinci or reauth."""
+        self.now = SAVED_EXPIRES
+        for login_data in (SAVED_LOGIN, REMEMBERED_LOGIN):
+            with self.subTest(has_cookie="extended_session_cookie" in login_data):
+                session = MagicMock(cookie_jar=CookieJar())
+                session.get.return_value = _jwt_response("", 500, body="<html>Internal Server Error</html>")
+                api = Opower(session, "Evergy", "user", "pw", login_data=login_data)
+
+                with self.assertRaisesRegex(CannotConnect, r"\(status 500\)"):
+                    await api.async_login(allow_mfa=False)
+
                 self.assertEqual([call.args[0] for call in session.get.call_args_list], [JWT_URL])
                 session.post.assert_not_called()
 
