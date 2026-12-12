@@ -1,5 +1,6 @@
 """Implementation of opower.com JSON API."""
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -19,6 +20,7 @@ from aiohttp.client_exceptions import ClientError, ClientResponseError
 from .const import USER_AGENT
 from .exceptions import ApiException, CannotConnect, InvalidAuth
 from .utilities import UtilityBase
+from .utilities.evergy import Evergy
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -617,7 +619,10 @@ class Opower:
         if self.utility.accepts_totp_secret() and self._optional_totp_secret:
             self.utility.set_totp_secret(self._optional_totp_secret.strip())
         self._login_data: dict[str, Any] = login_data or {}
+        if isinstance(self.utility, Evergy):
+            self._login_data = self._login_data.copy()
         self._access_token: str | None = None
+        self._evergy_jwt_lock = asyncio.Lock()
         self._customers: list[Any] = []
         # Keyed by customer uuid, for utilities with a separate access token per account.
         self._customer_tokens: dict[str, str] = {}
@@ -631,17 +636,27 @@ class Opower:
         self._register_streams: dict[str, _RegisterStreams | None] = {}
         self._warned_no_completed_bills = False
 
-    async def async_login(self) -> None:
+    async def async_login(self, *, allow_mfa: bool = True) -> None:
         """Login to the utility website and authorize opower.com for access.
 
-        :raises InvalidAuth: if login information is incorrect
+        With allow_mfa=False, Evergy reports a new email challenge as InvalidAuth.
+
+        :raises InvalidAuth: if login information is incorrect or reauthentication is required
         :raises MfaChallenge: if interactive MFA is required
         :raises CannotConnect: if we receive any HTTP error
         """
         try:
-            self._access_token = await self.utility.async_login(
-                self._session, self._username, self._password, self._login_data
-            )
+            if isinstance(self.utility, Evergy):
+                async with self._evergy_jwt_lock:
+                    login_data = self._login_data.copy()
+                    self._access_token = await self.utility.async_login(
+                        self._session, self._username, self._password, login_data, allow_mfa=allow_mfa
+                    )
+                    self._login_data = login_data
+            else:
+                self._access_token = await self.utility.async_login(
+                    self._session, self._username, self._password, self._login_data
+                )
             await self._async_get_customers_per_account_token()
         except ClientResponseError as err:
             if err.status in (401, 403):
@@ -649,6 +664,14 @@ class Opower:
             raise CannotConnect(err) from err
         except (ClientError, TimeoutError) as err:
             raise CannotConnect(err) from err
+
+    def get_evergy_login_data(self) -> dict[str, Any]:
+        """Return a snapshot of the current Evergy credentials for the caller to save."""
+        if not isinstance(self.utility, Evergy):
+            raise TypeError("Evergy login data requires an Evergy client")
+        if not self._access_token:
+            raise InvalidAuth("Evergy interactive authentication required")
+        return self._login_data.copy()
 
     async def async_get_accounts(self) -> list[Account]:
         """Get a list of accounts for the signed in user.
