@@ -1,9 +1,12 @@
 """Implementation of opower.com JSON API."""
 
+import asyncio
+import base64
 import dataclasses
 import json
 import logging
 import math
+import time
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
@@ -21,6 +24,56 @@ from .exceptions import ApiException, CannotConnect, InvalidAuth
 from .utilities import UtilityBase
 
 _LOGGER = logging.getLogger(__name__)
+
+# Re-login this many seconds before a JWT's `exp` claim.
+_JWT_EXPIRATION_BUFFER_SECONDS = 60.0
+
+# Fallback freshness window for cookie-based and non-JWT utilities whose session
+# lifetime is not exposed in a token.
+_FALLBACK_SESSION_TTL_SECONDS = 120.0
+
+
+def _jwt_expiration(token: str) -> float | None:
+    """Return the numeric JWT `exp` claim if `token` is a JWT, else None."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload_b64 = parts[1]
+    padding = "=" * (-len(payload_b64) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    exp = payload.get("exp")
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+        return float(exp)
+    return None
+
+
+def _token_deadline(token: str | None, now: float, mono: float) -> float:
+    """Return a monotonic refresh deadline for a token, falling back to the default TTL."""
+    if token and (exp := _jwt_expiration(token)) is not None:
+        return mono + max(exp - now - _JWT_EXPIRATION_BUFFER_SECONDS, _FALLBACK_SESSION_TTL_SECONDS)
+    return mono + _FALLBACK_SESSION_TTL_SECONDS
+
+
+def _extract_customer_uuid(headers: dict[str, str]) -> str | None:
+    """Extract the customer UUID from an Opower-Selected-Entities header if present."""
+    raw = headers.get("Opower-Selected-Entities")
+    if not raw:
+        return None
+    try:
+        entities = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(entities, list):
+        return None
+    for entity in entities:
+        if isinstance(entity, str) and entity.startswith("urn:opower:customer:uuid:"):
+            return entity.removeprefix("urn:opower:customer:uuid:")
+    return None
 
 
 def _parse_read_time(value: str, tz: ZoneInfo) -> datetime:
@@ -630,6 +683,9 @@ class Opower:
         # import/export registers", so we only ever probe once per account.
         self._register_streams: dict[str, _RegisterStreams | None] = {}
         self._warned_no_completed_bills = False
+        self._login_lock = asyncio.Lock()
+        self._login_generation = 0
+        self._session_deadline: float | None = None
 
     async def async_login(self) -> None:
         """Login to the utility website and authorize opower.com for access.
@@ -638,10 +694,13 @@ class Opower:
         :raises MfaChallenge: if interactive MFA is required
         :raises CannotConnect: if we receive any HTTP error
         """
+        async with self._login_lock:
+            await self._async_login_locked()
+
+    async def _async_login_locked(self) -> None:
+        """Perform a login while `self._login_lock` is held."""
         try:
-            self._access_token = await self.utility.async_login(
-                self._session, self._username, self._password, self._login_data
-            )
+            access_token = await self.utility.async_login(self._session, self._username, self._password, self._login_data)
             await self._async_get_customers_per_account_token()
         except ClientResponseError as err:
             if err.status in (401, 403):
@@ -649,6 +708,35 @@ class Opower:
             raise CannotConnect(err) from err
         except (ClientError, TimeoutError) as err:
             raise CannotConnect(err) from err
+        now = time.time()
+        mono = time.monotonic()
+        self._access_token = access_token
+        self._session_deadline = (
+            min(_token_deadline(token, now, mono) for token in self._customer_tokens.values())
+            if self._customer_tokens
+            else _token_deadline(access_token, now, mono)
+        )
+        self._login_generation += 1
+
+    async def _async_ensure_login(self, *, min_generation: int = 1) -> None:
+        """Re-login if a previously established session has expired or was invalidated."""
+        async with self._login_lock:
+            if (
+                self._login_generation >= min_generation
+                and self._session_deadline is not None
+                and time.monotonic() < self._session_deadline
+            ):
+                return
+            await self._async_login_locked()
+
+    def _refresh_auth_header(self, headers: dict[str, str], customer_uuid: str | None) -> dict[str, str]:
+        """Return a copy of `headers` updated with the current Bearer token."""
+        refreshed = dict(headers)
+        if access_token := self._customer_tokens.get(customer_uuid or "", self._access_token):
+            refreshed["authorization"] = f"Bearer {access_token}"
+        else:
+            refreshed.pop("authorization", None)
+        return refreshed
 
     async def async_get_accounts(self) -> list[Account]:
         """Get a list of accounts for the signed in user.
@@ -1101,7 +1189,10 @@ class Opower:
         headers = self._get_headers()
         if access_token:
             headers["authorization"] = f"Bearer {access_token}"
-        result = await self._async_get_request(url, {}, headers)
+            # Called inside _async_login_locked() while _login_lock is held.
+            result = await self._async_send_json("GET", url, headers, params={})
+        else:
+            result = await self._async_get_request(url, {}, headers)
         if "customers" not in result:
             raise ApiException("No 'customers' in the multi-account-v1 response", url=url)
         return list(result["customers"])
@@ -2374,24 +2465,74 @@ class Opower:
             return "webcenter"
         return "ei"
 
-    async def _async_get_request(self, url: str, params: dict[str, str], headers: dict[str, str]) -> Any:
-        full_url = f"{url}?{urlencode(params)}"
-        _LOGGER.debug("Fetching: %s", full_url)
+    async def _async_send_json(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        *,
+        params: dict[str, str] | None = None,
+        json_payload: dict[str, Any] | None = None,
+    ) -> Any:
+        """Send a single HTTP JSON request without session management or 401 retry."""
+        if method == "GET":
+            display_url = f"{url}?{urlencode(params or {})}"
+            log_prefix, response_log_prefix = "Fetching", "Fetched"
+        else:
+            display_url = url
+            log_prefix, response_log_prefix = "GraphQL query to", "GraphQL response"
+
+        _LOGGER.debug("%s: %s", log_prefix, display_url)
         try:
-            async with self._session.get(url, params=params, headers=headers) as resp:
+            cm = (
+                self._session.get(url, params=params, headers=headers)
+                if method == "GET"
+                else self._session.post(url, headers=headers, json=json_payload)
+            )
+            async with cm as resp:
                 if not resp.ok:
                     raise ApiException(
                         f"HTTP Error: {resp.status}",
-                        url=full_url,
+                        url=display_url,
                         status=resp.status,
                         response_text=await resp.text(),
                     )
                 result = await resp.json()
                 if _LOGGER.isEnabledFor(logging.DEBUG - 1):
-                    _LOGGER.log(logging.DEBUG - 1, "Fetched: %s", json.dumps(result, indent=2))
+                    _LOGGER.log(logging.DEBUG - 1, "%s: %s", response_log_prefix, json.dumps(result, indent=2))
                 return result
         except (ClientError, TimeoutError, json.JSONDecodeError) as e:
-            raise ApiException(f"Client Error: {e}", url=full_url) from e
+            raise ApiException(f"Client Error: {e}", url=display_url) from e
+
+    async def _async_request(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        *,
+        params: dict[str, str] | None = None,
+        json_payload: dict[str, Any] | None = None,
+    ) -> Any:
+        """Send an authenticated JSON request with proactive re-login and single 401 retry."""
+        if self._login_generation == 0:
+            return await self._async_send_json(method, url, headers, params=params, json_payload=json_payload)
+
+        customer_uuid = _extract_customer_uuid(headers)
+        await self._async_ensure_login()
+        req_headers = self._refresh_auth_header(headers, customer_uuid)
+        gen = self._login_generation
+        try:
+            return await self._async_send_json(method, url, req_headers, params=params, json_payload=json_payload)
+        except ApiException as err:
+            if err.status != 401:
+                raise
+            _LOGGER.debug("Received 401 from %s; re-authenticating and retrying once", err.url)
+            await self._async_ensure_login(min_generation=gen + 1)
+            req_headers = self._refresh_auth_header(req_headers, customer_uuid)
+            return await self._async_send_json(method, url, req_headers, params=params, json_payload=json_payload)
+
+    async def _async_get_request(self, url: str, params: dict[str, str], headers: dict[str, str]) -> Any:
+        return await self._async_request("GET", url, headers, params=params)
 
     async def _async_post_graphql(
         self,
@@ -2401,31 +2542,18 @@ class Opower:
     ) -> Any:
         """Execute a GraphQL query against the Opower API."""
         url = f"https://{self._get_subdomain()}.opower.com/{self._get_api_root()}/edge/apis/dsm-graphql-v1/cws/graphql"
-        _LOGGER.debug("GraphQL query to: %s", url)
         payload: dict[str, Any] = {"query": query}
         if variables is not None:
             payload["variables"] = variables
-        try:
-            async with self._session.post(
-                url,
-                headers={**headers, "Content-Type": "application/json"},
-                json=payload,
-            ) as resp:
-                if not resp.ok:
-                    raise ApiException(
-                        f"HTTP Error: {resp.status}",
-                        url=url,
-                        status=resp.status,
-                        response_text=await resp.text(),
-                    )
-                result = await resp.json()
-                if _LOGGER.isEnabledFor(logging.DEBUG - 1):
-                    _LOGGER.log(logging.DEBUG - 1, "GraphQL response: %s", json.dumps(result, indent=2))
-                if "errors" in result:
-                    raise ApiException(
-                        f"GraphQL Error: {result['errors']}",
-                        url=url,
-                    )
-                return result
-        except (ClientError, TimeoutError, json.JSONDecodeError) as e:
-            raise ApiException(f"Client Error: {e}", url=url) from e
+        result = await self._async_request(
+            "POST",
+            url,
+            {**headers, "Content-Type": "application/json"},
+            json_payload=payload,
+        )
+        if "errors" in result:
+            raise ApiException(
+                f"GraphQL Error: {result['errors']}",
+                url=url,
+            )
+        return result
