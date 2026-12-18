@@ -101,6 +101,37 @@ class SMUDOktaResponseSamlResponseValueParser(HTMLParser):
             self.saml_response = next((value for name, value in attrs if name == "value"), None)
 
 
+class SMUDAccountSelectionParser(HTMLParser):
+    """HTML parser for the account selection page SMUD shows when a login has several accounts."""
+
+    def __init__(self) -> None:
+        """Initialize."""
+        super().__init__()
+        self.form_action: str | None = None
+        self.form_fields: dict[str, str] = {}
+        self.accounts: list[tuple[str, str | None]] = []
+        self._in_select_form = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Collect the account selection form fields and the listed account numbers."""
+        attr_map = dict(attrs)
+        if tag == "form":
+            action = attr_map.get("action") or ""
+            self._in_select_form = URL(action).path.lower() == "/signin/accountselection"
+            if self._in_select_form and self.form_action is None:
+                self.form_action = action
+        elif tag == "input" and self._in_select_form and attr_map.get("name"):
+            self.form_fields[str(attr_map["name"])] = attr_map.get("value") or ""
+        number = attr_map.get("data-account-number")
+        if number and all(known != number for known, _ in self.accounts):
+            self.accounts.append((number, attr_map.get("data-account-type")))
+
+    def handle_endtag(self, tag: str) -> None:
+        """Track leaving a form."""
+        if tag == "form":
+            self._in_select_form = False
+
+
 class SMUD(UtilityBase):
     """Sacramento Municipal Utility District (SMUD)."""
 
@@ -181,9 +212,7 @@ class SMUD(UtilityBase):
 
         await self.log_response(login_response, session)
 
-        login_response_body = await login_response.text()
-        if "could not be authenticated" in login_response_body:
-            raise InvalidAuth("Username/Password are invalid")
+        await self.async_check_login_response(session, login_response)
 
         smud_energyusage_page_url = "https://myaccount.smud.org/manage/opowerresidential/energyusage"
 
@@ -285,6 +314,48 @@ class SMUD(UtilityBase):
 
         return
 
+    async def async_check_login_response(self, session: ClientSession, login_response: ClientResponse) -> None:
+        """Raise on bad credentials and select an account if SMUD asks for one."""
+        login_response_body = await login_response.text()
+        if "could not be authenticated" in login_response_body:
+            raise InvalidAuth("Username/Password are invalid")
+
+        # Logins with more than one account land on an account selection page.
+        # Until an account is selected, the energy usage page redirects back to sign-in.
+        if login_response.url.path.lower() == "/signin/accountselection":
+            await self.async_select_account(session, login_response_body)
+
+    async def async_select_account(self, session: ClientSession, account_selection_html: str) -> None:
+        """Select an account on SMUD's account selection page (the first listed one)."""
+        parser = SMUDAccountSelectionParser()
+        parser.feed(account_selection_html)
+        if not parser.form_action or not parser.accounts:
+            raise CannotConnect("Could not parse the SMUD account selection page")
+
+        account_number, account_type = parser.accounts[0]
+        _LOGGER.debug(
+            "SMUD login has %d accounts, selecting the account ending in %s",
+            len(parser.accounts),
+            account_number[-4:],
+        )
+
+        data = dict(parser.form_fields)
+        data["SelectedAccountNumber"] = account_number
+        if account_type:
+            data["SelectedAccountType"] = account_type
+
+        selection_response = await session.post(
+            URL("https://myaccount.smud.org/").join(URL(parser.form_action)),
+            data=data,
+            headers={"User-Agent": USER_AGENT},
+            raise_for_status=True,
+        )
+
+        await self.log_response(selection_response, session)
+
+        if selection_response.url.path.lower().startswith("/signin"):
+            raise CannotConnect("SMUD did not accept the account selection")
+
     @staticmethod
     def get_okta_url_from_response_redirect(energyusage_response: ClientResponse) -> str:
         """Get the OKTA URL to open next from the last redirect of the previous response."""
@@ -292,9 +363,17 @@ class SMUD(UtilityBase):
         #   ?token=20111...6QJMn
         #   &redirectUrl=https://smud.okta.com/app/sacramentomunicipalutilitydistrict_opower_1/exk2i...cF0x7/sso/saml
         #       ?RelayState=https://smud.opower.com/ei/app/myEnergyUse
+        if not energyusage_response.history:
+            raise CannotConnect("SMUD energy usage page did not redirect to Okta")
+
         energyUsageResponseRedirectedFinalUrl = energyusage_response.history[-1].url
 
         query_parts = parse_qs(energyUsageResponseRedirectedFinalUrl.query_string)
+
+        if "redirectUrl" not in query_parts:
+            raise CannotConnect(
+                f"SMUD energy usage page redirected to {energyUsageResponseRedirectedFinalUrl.path} instead of Okta"
+            )
 
         return str(query_parts["redirectUrl"][0])
 
