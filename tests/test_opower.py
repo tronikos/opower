@@ -6,7 +6,7 @@ import dataclasses
 import json
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -21,7 +21,10 @@ from opower import (
     Account,
     AggregateType,
     CannotConnect,
+    CostRead,
     MeterType,
+    MfaChallenge,
+    MfaHandlerBase,
     Opower,
     ReadResolution,
     UnitOfMeasure,
@@ -36,8 +39,6 @@ from opower.utilities.pge import PGE, _aura_community_action_execute
 from tests.mock_http import MockResponse
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from opower.utilities import UtilityBase
 
 
@@ -4802,13 +4803,20 @@ def test_jwt_expiration_parsing() -> None:
     assert _jwt_expiration(_make_jwt({"sub": "user"})) is None
     assert _jwt_expiration(_make_jwt({"exp": "not-a-number"})) is None
     assert _jwt_expiration(_make_jwt({"exp": True})) is None
+    assert _jwt_expiration(_make_jwt({"exp": float("nan")})) is None
+    assert _jwt_expiration(_make_jwt({"exp": float("inf")})) is None
+    assert _jwt_expiration(_make_jwt({"exp": float("-inf")})) is None
     assert _jwt_expiration("opaque-token") is None
     assert _jwt_expiration("a.!!!.c") is None
 
 
 @pytest.mark.asyncio
-async def test_async_login_serializes_concurrent_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test concurrent async_login calls do not overlap inside utility.async_login."""
+async def test_async_login_serializes_and_shares_with_force_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test async_login(force=True) serializes calls and force=False shares in-flight/fresh logins."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
     opower = _make_opower(_QueueSession([]))
     active = max_active = calls = 0
 
@@ -4819,12 +4827,18 @@ async def test_async_login_serializes_concurrent_calls(monkeypatch: pytest.Monke
         calls += 1
         await asyncio.sleep(0)
         active -= 1
-        return _make_jwt({"exp": 2000.0})
+        return _make_jwt({"exp": now + 1800})
 
     monkeypatch.setattr(opower.utility, "async_login", slow_login)
-    await asyncio.gather(opower.async_login(), opower.async_login())
 
-    assert calls == 2
+    # force=False shares concurrent initial logins and reuses the fresh session.
+    await asyncio.gather(opower.async_login(force=False), opower.async_login(force=False))
+    await opower.async_login(force=False)
+    assert calls == 1
+
+    # force=True (default) serializes concurrent calls without overlapping.
+    await asyncio.gather(opower.async_login(), opower.async_login())
+    assert calls == 3
     assert max_active == 1
 
 
@@ -4851,7 +4865,7 @@ async def test_jwt_session_reused_until_exp_then_refreshed(monkeypatch: pytest.M
     await opower.async_login()
     assert len(calls) == 1
 
-    # 20 minutes later: past 2-minute fallback TTL, still 10 minutes before JWT exp.
+    # 20 minutes later: past 15-minute fallback TTL, still 10 minutes before JWT exp.
     now += 1200.0
     mono += 1200.0
     assert await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers()) == {"ok": 1}
@@ -4874,20 +4888,34 @@ async def test_jwt_session_reused_until_exp_then_refreshed(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("utility_name", "tokens"),
+    ("utility_name", "tokens", "reuse_after", "refresh_after"),
     [
-        ("Consolidated Edison (ConEd)", ["opaque-1", "opaque-2"]),
-        ("Sacramento Municipal Utility District (SMUD)", [None, None]),
-        ("Consolidated Edison (ConEd)", [_make_jwt({"exp": 1_000_010.0}), _make_jwt({"exp": 1_000_010.0})]),
-        ("Consolidated Edison (ConEd)", [_make_jwt({"exp": 1_000_060.001}), _make_jwt({"exp": 1_000_060.001})]),
+        ("Consolidated Edison (ConEd)", ["opaque-1", "opaque-2"], 899.0, 901.0),
+        ("Sacramento Municipal Utility District (SMUD)", [None, None], 899.0, 901.0),
+        # Short-lived 150s JWT preserves its 60s buffer (refreshes at 90s, not 900s).
+        (
+            "Consolidated Edison (ConEd)",
+            [_make_jwt({"exp": 1_000_150.0}), _make_jwt({"exp": 1_000_300.0})],
+            89.0,
+            91.0,
+        ),
+        # Clock-skewed / already-near-expiry JWT uses the 60s minimum floor.
+        (
+            "Consolidated Edison (ConEd)",
+            [_make_jwt({"exp": 1_000_010.0}), _make_jwt({"exp": 1_000_010.0})],
+            59.0,
+            61.0,
+        ),
     ],
 )
-async def test_fallback_ttl_for_non_jwt_cookie_and_skewed_jwt(
+async def test_fallback_ttl_for_non_jwt_cookie_and_short_or_skewed_jwt(
     monkeypatch: pytest.MonkeyPatch,
     utility_name: str,
     tokens: list[str | None],
+    reuse_after: float,
+    refresh_after: float,
 ) -> None:
-    """Test opaque, cookie, and skewed-JWT sessions reuse within fallback TTL and refresh after."""
+    """Test opaque, cookie, short-lived JWT, and skewed-JWT sessions reuse until deadline and refresh after."""
     mono = 100.0
     monkeypatch.setattr("opower.opower.time.time", lambda: 1_000_000.0)
     monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
@@ -4899,13 +4927,13 @@ async def test_fallback_ttl_for_non_jwt_cookie_and_skewed_jwt(
     await opower.async_login()
     assert len(calls) == 1
 
-    # Within fallback TTL (60s < 120s): reuses session.
-    mono += 60.0
+    # Before deadline: reuses session.
+    mono = 100.0 + reuse_after
     await opower._async_get_request("https://example.opower.com/ei/test", {}, opower._get_headers())
     assert len(calls) == 1
 
-    # Past fallback TTL (121s >= 120s): proactively re-logins.
-    mono += 61.0
+    # Past deadline: proactively re-logins.
+    mono = 100.0 + refresh_after
     await opower._async_get_request("https://example.opower.com/ei/test", {}, opower._get_headers())
     assert len(calls) == 2
     if tokens[1] is not None:
@@ -5008,20 +5036,31 @@ async def test_401_no_infinite_retry_and_403_500_no_relogin(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_cls", [InvalidAuth, CannotConnect])
-async def test_relogin_error_propagates_directly(
+async def test_relogin_error_propagates_and_clears_deadline(
     monkeypatch: pytest.MonkeyPatch,
     error_cls: type[Exception],
 ) -> None:
-    """Test InvalidAuth and CannotConnect during reactive re-login are not wrapped in ApiException."""
-    now = 1_000_000.0
+    """Test reactive re-login errors propagate directly and clear the stale session deadline."""
+    now, mono = 1_000_000.0, 100.0
     monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
 
-    opower = _make_opower(_QueueSession([MockResponse(status=401, text="Unauthorized")]))
-    _patch_login(monkeypatch, opower, [_make_jwt({"exp": now + 1800}), error_cls("auth failed")])
+    token1 = _make_jwt({"exp": now + 1800, "seq": 1})
+    token2 = _make_jwt({"exp": now + 3600, "seq": 2})
+    session = _QueueSession([MockResponse(status=401, text="Unauthorized"), MockResponse(payload={"ok": True})])
+    opower = _make_opower(session)
+    calls = _patch_login(monkeypatch, opower, [token1, error_cls("auth failed"), token2])
     await opower.async_login()
 
     with pytest.raises(error_cls):
         await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers())
+    assert opower._session_deadline is None
+
+    # Next request re-authenticates immediately without sending a doomed request with token1.
+    assert await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers()) == {"ok": True}
+    assert len(calls) == 3
+    assert len(session.requests) == 2
+    assert session.requests[1]["headers"]["authorization"] == f"Bearer {token2}"
 
 
 @pytest.mark.asyncio
@@ -5083,7 +5122,7 @@ async def test_per_account_tokens_proactive_and_401_refresh_without_deadlock(mon
     async def fake_iter_tokens(*_args: object) -> Any:
         tokens: tuple[str, ...] = rounds[login_round - 1]
         if login_round == 3:
-            tokens = (*tokens, "bad-third-token")
+            tokens = (*tokens, "", "bad-third-token")
         for tok in tokens:
             yield tok
 
@@ -5109,3 +5148,63 @@ async def test_per_account_tokens_proactive_and_401_refresh_without_deadlock(mon
     assert login_round == 3
     assert session.requests[5]["headers"]["authorization"] == f"Bearer {rounds[1][1]}"
     assert session.requests[9]["headers"]["authorization"] == f"Bearer {rounds[2][1]}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_factory", [lambda: InvalidAuth("bad creds"), lambda: MfaChallenge("mfa", Mock(spec=MfaHandlerBase))]
+)
+async def test_optional_enrichment_helpers_propagate_auth_and_mfa_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: Callable[[], Exception],
+) -> None:
+    """Test _async_get_usage_after and _async_add_import_export propagate InvalidAuth and MfaChallenge."""
+    tz = ZoneInfo("America/New_York")
+    account = _realtime_account()
+    read = CostRead(
+        start_time=datetime(2026, 9, 1, 0, 0, tzinfo=tz),
+        end_time=datetime(2026, 9, 1, 1, 0, tzinfo=tz),
+        consumption=1.0,
+        provided_cost=0.2,
+    )
+    opower = _make_opower(_QueueSession([]))
+
+    async def fail_dated(*_args: object, **_kwargs: object) -> list[Any]:
+        raise error_factory()
+
+    async def fail_registers(*_args: object, **_kwargs: object) -> dict[Any, Any]:
+        raise error_factory()
+
+    monkeypatch.setattr(opower, "_async_get_dated_data", fail_dated)
+    monkeypatch.setattr(opower, "async_get_interval_register_reads", fail_registers)
+
+    err_type = type(error_factory())
+    with pytest.raises(err_type):
+        await opower._async_get_usage_after(account, AggregateType.HOUR, read, datetime(2026, 9, 2, 0, 0, tzinfo=tz), tz)
+
+    with pytest.raises(err_type):
+        await opower._async_add_import_export(account, AggregateType.HOUR, [read])
+
+
+@pytest.mark.asyncio
+async def test_realtime_usage_does_not_fallback_on_relogin_cannot_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test CannotConnect from re-authentication propagates without falling back to legacy REST."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
+    session = _QueueSession([])
+    opower = _make_opower(session)
+    calls = _patch_login(monkeypatch, opower, [_make_jwt({"exp": now + 1800}), CannotConnect("login down")])
+
+    await opower.async_login()
+    assert len(calls) == 1
+
+    # Expire the session so the GraphQL realtime request triggers a proactive re-login that fails.
+    now += 1800.0
+    mono += 1800.0
+    with pytest.raises(CannotConnect, match="login down"):
+        await opower.async_get_realtime_usage_reads(_realtime_account())
+
+    assert len(calls) == 2
+    assert session.requests == []

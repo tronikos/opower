@@ -20,7 +20,7 @@ import arrow
 from aiohttp.client_exceptions import ClientError, ClientResponseError
 
 from .const import USER_AGENT
-from .exceptions import ApiException, CannotConnect, InvalidAuth
+from .exceptions import ApiException, CannotConnect, InvalidAuth, MfaChallenge
 from .utilities import UtilityBase
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,9 +28,15 @@ _LOGGER = logging.getLogger(__name__)
 # Re-login this many seconds before a JWT's `exp` claim.
 _JWT_EXPIRATION_BUFFER_SECONDS = 60.0
 
+# Minimum TTL for a newly issued JWT so forward local clock skew (where `exp`
+# appears already expired) does not trigger a re-login on every request.
+_JWT_MIN_SESSION_TTL_SECONDS = 60.0
+
 # Fallback freshness window for cookie-based and non-JWT utilities whose session
-# lifetime is not exposed in a token.
-_FALLBACK_SESSION_TTL_SECONDS = 120.0
+# lifetime is not exposed in a token. Matches typical 15-minute utility portal
+# web-session cookies (e.g., observed 15m ConEd web cookies); reactive 401 retry
+# handles earlier expiry.
+_FALLBACK_SESSION_TTL_SECONDS = 900.0
 
 
 def _jwt_expiration(token: str) -> float | None:
@@ -47,7 +53,7 @@ def _jwt_expiration(token: str) -> float | None:
     if not isinstance(payload, dict):
         return None
     exp = payload.get("exp")
-    if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool) and math.isfinite(exp):
         return float(exp)
     return None
 
@@ -55,7 +61,7 @@ def _jwt_expiration(token: str) -> float | None:
 def _token_deadline(token: str | None, now: float, mono: float) -> float:
     """Return a monotonic refresh deadline for a token, falling back to the default TTL."""
     if token and (exp := _jwt_expiration(token)) is not None:
-        return mono + max(exp - now - _JWT_EXPIRATION_BUFFER_SECONDS, _FALLBACK_SESSION_TTL_SECONDS)
+        return mono + max(exp - now - _JWT_EXPIRATION_BUFFER_SECONDS, _JWT_MIN_SESSION_TTL_SECONDS)
     return mono + _FALLBACK_SESSION_TTL_SECONDS
 
 
@@ -687,18 +693,27 @@ class Opower:
         self._login_generation = 0
         self._session_deadline: float | None = None
 
-    async def async_login(self) -> None:
+    async def async_login(self, *, force: bool = True) -> None:
         """Login to the utility website and authorize opower.com for access.
 
+        When ``force`` is ``False``, reuses a fresh session and shares any
+        in-flight login. Once logged in, subsequent API requests automatically
+        re-login before expiry or on HTTP 401.
+
+        :param force: whether to force a new login even if the current session is fresh
         :raises InvalidAuth: if login information is incorrect
         :raises MfaChallenge: if interactive MFA is required
         :raises CannotConnect: if we receive any HTTP error
         """
+        if not force:
+            await self._async_ensure_login()
+            return
         async with self._login_lock:
             await self._async_login_locked()
 
     async def _async_login_locked(self) -> None:
         """Perform a login while `self._login_lock` is held."""
+        self._session_deadline = None
         try:
             access_token = await self.utility.async_login(self._session, self._username, self._password, self._login_data)
             await self._async_get_customers_per_account_token()
@@ -719,7 +734,7 @@ class Opower:
         self._login_generation += 1
 
     async def _async_ensure_login(self, *, min_generation: int = 1) -> None:
-        """Re-login if a previously established session has expired or was invalidated."""
+        """Ensure an active unexpired session, logging in if needed."""
         async with self._login_lock:
             if (
                 self._login_generation >= min_generation
@@ -1112,14 +1127,13 @@ class Opower:
                 await self._async_get_user_accounts()
 
             try:
-                self._customers.extend(await self._async_fetch_multi_account_customers())
+                self._customers = await self._async_fetch_multi_account_customers()
             except ApiException as err:
                 if self.utility.is_dss():
                     _LOGGER.debug(
                         "Failed to fetch customers from multi-account-v1, falling back to service agreements: %s",
                         err,
                     )
-                    self._customers = []
                     await self._async_get_dss_customers()
                 else:
                     raise
@@ -1141,7 +1155,7 @@ class Opower:
         customer_tokens: dict[str, str] = {}
         failed = False
         async for token in self.utility.async_iter_account_tokens(self._session):
-            if token is None:
+            if not token:
                 failed = True
                 continue
             # Opower ties the token to an account on first use, which must happen
@@ -1187,7 +1201,7 @@ class Opower:
             "/customers?offset=0&batchSize=100&addressFilter="
         )
         headers = self._get_headers()
-        if access_token:
+        if access_token is not None:
             headers["authorization"] = f"Bearer {access_token}"
             # Called inside _async_login_locked() while _login_lock is held.
             result = await self._async_send_json("GET", url, headers, params={})
@@ -1237,7 +1251,7 @@ class Opower:
             )
 
         if utility_accounts:
-            self._customers.append({"uuid": customer_uuid, "utilityAccounts": utility_accounts})
+            self._customers = [{"uuid": customer_uuid, "utilityAccounts": utility_accounts}]
 
         if not self._customers:
             _LOGGER.warning(
@@ -1260,8 +1274,7 @@ class Opower:
                 "pageOffset=0&pageLimit=100"
             )
             result = await self._async_get_request(url, {}, self._get_headers())
-            for account in result["accounts"]:
-                self._user_accounts.append(account)
+            self._user_accounts = list(result["accounts"])
 
         if not self._user_accounts:
             raise CannotConnect(f"No user accounts found for {self.utility.name()}")
@@ -1345,6 +1358,8 @@ class Opower:
                 for cost_read in (_to_cost_read(read, tz) for read in reads)
                 if cost_read.start_time >= last_cost_read.end_time
             ]
+        except (InvalidAuth, MfaChallenge):
+            raise
         except Exception as err:
             # Deliberately everything, not just ApiException, as in _async_add_import_export: these reads
             # are an optional addition to cost reads already fetched, so no failure here (including a
@@ -1594,6 +1609,8 @@ class Opower:
                 min(read.start_time for read in reads),
                 max(read.end_time for read in reads),
             )
+        except (InvalidAuth, MfaChallenge):
+            raise
         except Exception as err:
             # Deliberately everything, not just ApiException. This is optional
             # garnish on reads that are already complete, so no failure of it may
@@ -2033,31 +2050,26 @@ class Opower:
             },
         )
         billing_account = (result.get("data") or {}).get("billingAccountByAuthContext") or {}
-        service_agreements_connection = billing_account.get("serviceAgreementsConnection") or {}
-        service_agreement_edges = service_agreements_connection.get("edges") or []
-        if len(service_agreement_edges) != 1:
-            self._forget_realtime_graphql_metadata(account)
-            raise CannotConnect("GraphQL realtime service agreement mapping changed")
-        service_agreement = service_agreement_edges[0].get("node") or {}
-        service_points_connection = service_agreement.get("servicePointsConnection") or {}
-        service_point_edges = service_points_connection.get("edges") or []
-        if len(service_point_edges) != 1:
-            self._forget_realtime_graphql_metadata(account)
-            raise CannotConnect("GraphQL realtime service point mapping changed")
-        service_point = service_point_edges[0].get("node") or {}
-        streams = service_point.get("intervalReads") or []
+        service_agreement_edges = (billing_account.get("serviceAgreementsConnection") or {}).get("edges") or []
+        service_agreement = (service_agreement_edges[0].get("node") or {}) if len(service_agreement_edges) == 1 else None
+        service_point_edges = (
+            ((service_agreement.get("servicePointsConnection") or {}).get("edges") or [])
+            if service_agreement is not None
+            else []
+        )
+        service_point = (service_point_edges[0].get("node") or {}) if len(service_point_edges) == 1 else None
+        streams = (service_point.get("intervalReads") or []) if service_point is not None else []
         if len(streams) != 1:
             self._forget_realtime_graphql_metadata(account)
-            raise CannotConnect("GraphQL realtime register mapping changed")
+            _LOGGER.debug("GraphQL realtime mapping changed")
+            return None
         for read in streams[0].get("reads") or []:
             measured_amount = read.get("measuredAmount")
             if not measured_amount or measured_amount.get("value") is None:
                 continue
             time_interval = str(read.get("timeInterval") or "")
-            if "/" not in time_interval:
-                raise CannotConnect("GraphQL realtime read has an invalid time interval")
-            start_time, end_time = time_interval.split("/", 1)
             try:
+                start_time, end_time = time_interval.split("/", 1)
                 reads.append(
                     UsageRead(
                         start_time=_parse_read_time(start_time, tz),
@@ -2066,10 +2078,10 @@ class Opower:
                     )
                 )
             except (TypeError, ValueError) as err:
-                # Anything unparsable is a changed contract, not a bad read. Raise
-                # so the caller falls back to REST rather than returning a series
-                # with holes in it.
-                raise CannotConnect(f"GraphQL realtime read could not be parsed: {err}") from err
+                # Anything unparsable is a changed contract, not a bad read. Return
+                # None so the caller falls back to REST rather than returning holes.
+                _LOGGER.debug("GraphQL realtime read could not be parsed: %s", err)
+                return None
 
         reads.sort(key=lambda read: read.start_time)
         return reads
@@ -2089,7 +2101,7 @@ class Opower:
         if self.utility.supports_realtime_usage() and account.meter_type is MeterType.ELEC:
             try:
                 graphql_reads = await self._async_get_graphql_realtime_usage_reads(account)
-            except (ApiException, CannotConnect) as err:
+            except ApiException as err:
                 _LOGGER.debug(
                     "GraphQL realtime usage failed; falling back to legacy REST: %s",
                     err,
