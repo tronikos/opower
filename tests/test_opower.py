@@ -1,10 +1,12 @@
 """Tests for Opower."""
 
 import asyncio
+import base64
 import dataclasses
 import json
 import logging
 import os
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -19,7 +21,10 @@ from opower import (
     Account,
     AggregateType,
     CannotConnect,
+    CostRead,
     MeterType,
+    MfaChallenge,
+    MfaHandlerBase,
     Opower,
     ReadResolution,
     UnitOfMeasure,
@@ -29,12 +34,11 @@ from opower import (
     select_utility,
 )
 from opower.exceptions import ApiException, InvalidAuth
-from opower.opower import Customer, _to_cost_read
+from opower.opower import Customer, _jwt_expiration, _to_cost_read
 from opower.utilities.pge import PGE, _aura_community_action_execute
+from tests.mock_http import MockResponse
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from opower.utilities import UtilityBase
 
 
@@ -4737,3 +4741,470 @@ async def test_async_get_forecast_handles_null_graphql_fields(monkeypatch: pytes
         assert len(forecasts) == 1
         assert forecasts[0].current_date == date(2026, 10, 1)
         assert forecasts[0].forecasted_usage == 300.0
+
+
+def _make_jwt(payload: dict[str, Any]) -> str:
+    """Build an unsigned test JWT with the given payload."""
+    header = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').rstrip(b"=").decode()
+    body = base64.urlsafe_b64encode(json.dumps(payload).encode()).rstrip(b"=").decode()
+    return f"{header}.{body}.sig"
+
+
+class _QueueSession:
+    """Mock aiohttp session returning a sequence of MockResponse objects."""
+
+    def __init__(self, responses: list[Any]) -> None:
+        self._responses = list(responses)
+        self.requests: list[dict[str, Any]] = []
+
+    def _next(self, method: str, url: str, **kwargs: Any) -> Any:
+        self.requests.append({"method": method, "url": url, **kwargs})
+        return self._responses.pop(0)
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        return self._next("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> Any:
+        return self._next("POST", url, **kwargs)
+
+
+def _make_opower(session: Any, utility_name: str = "Consolidated Edison (ConEd)") -> Opower:
+    return Opower(
+        cast("aiohttp.ClientSession", session),
+        utility_name,
+        username="test",
+        password="test",  # noqa: S106
+    )
+
+
+def _patch_login(
+    monkeypatch: pytest.MonkeyPatch,
+    opower: Opower,
+    results: Sequence[str | Exception | None],
+) -> list[int]:
+    calls: list[int] = []
+
+    async def fake_login(*_args: object) -> str | None:
+        calls.append(len(calls) + 1)
+        await asyncio.sleep(0)
+        item = results[min(len(calls) - 1, len(results) - 1)]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(opower.utility, "async_login", fake_login)
+    return calls
+
+
+def test_jwt_expiration_parsing() -> None:
+    """Test _jwt_expiration extracts numeric exp claims and rejects invalid tokens."""
+    assert _jwt_expiration(_make_jwt({"exp": 1700000000})) == 1700000000.0
+    assert _jwt_expiration(_make_jwt({"exp": 1700000000.5})) == 1700000000.5
+    assert _jwt_expiration(_make_jwt({"sub": "user"})) is None
+    assert _jwt_expiration(_make_jwt({"exp": "not-a-number"})) is None
+    assert _jwt_expiration(_make_jwt({"exp": True})) is None
+    assert _jwt_expiration(_make_jwt({"exp": float("nan")})) is None
+    assert _jwt_expiration(_make_jwt({"exp": float("inf")})) is None
+    assert _jwt_expiration(_make_jwt({"exp": float("-inf")})) is None
+    assert _jwt_expiration("opaque-token") is None
+    assert _jwt_expiration("a.!!!.c") is None
+
+
+@pytest.mark.asyncio
+async def test_async_login_serializes_and_shares_with_force_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test async_login(force=True) serializes calls and force=False shares in-flight/fresh logins."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
+    opower = _make_opower(_QueueSession([]))
+    active = max_active = calls = 0
+
+    async def slow_login(*_args: object) -> str:
+        nonlocal active, max_active, calls
+        active += 1
+        max_active = max(max_active, active)
+        calls += 1
+        await asyncio.sleep(0)
+        active -= 1
+        return _make_jwt({"exp": now + 1800})
+
+    monkeypatch.setattr(opower.utility, "async_login", slow_login)
+
+    # force=False shares concurrent initial logins and reuses the fresh session.
+    await asyncio.gather(opower.async_login(force=False), opower.async_login(force=False))
+    await opower.async_login(force=False)
+    assert calls == 1
+
+    # force=True (default) serializes concurrent calls without overlapping.
+    await asyncio.gather(opower.async_login(), opower.async_login())
+    assert calls == 3
+    assert max_active == 1
+
+
+@pytest.mark.asyncio
+async def test_jwt_session_reused_until_exp_then_refreshed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test JWT tokens stay valid past the fallback TTL and refresh within the exp buffer."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
+    token1 = _make_jwt({"exp": now + 1800, "seq": 1})
+    token2 = _make_jwt({"exp": now + 3600, "seq": 2})
+    session = _QueueSession(
+        [
+            MockResponse(payload={"ok": 1}),
+            MockResponse(payload={"data": {"ok": 2}}),
+            MockResponse(payload={"ok": 3}),
+            MockResponse(payload={"ok": 4}),
+        ]
+    )
+    opower = _make_opower(session)
+    calls = _patch_login(monkeypatch, opower, [token1, token2])
+
+    await opower.async_login()
+    assert len(calls) == 1
+
+    # 20 minutes later: past 15-minute fallback TTL, still 10 minutes before JWT exp.
+    now += 1200.0
+    mono += 1200.0
+    assert await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers()) == {"ok": 1}
+    assert await opower._async_post_graphql("query { test }", opower._get_headers()) == {"data": {"ok": 2}}
+    assert len(calls) == 1
+    assert session.requests[0]["headers"]["authorization"] == f"Bearer {token1}"
+    assert session.requests[1]["headers"]["authorization"] == f"Bearer {token1}"
+
+    # 50 seconds before exp (inside the 60s buffer): concurrent requests share one re-login and refresh headers.
+    now += 550.0
+    mono += 550.0
+    r3, r4 = await asyncio.gather(
+        opower._async_get_request("https://cned.opower.com/ei/a", {}, opower._get_headers()),
+        opower._async_get_request("https://cned.opower.com/ei/b", {}, opower._get_headers()),
+    )
+    assert {r3["ok"], r4["ok"]} == {3, 4}
+    assert len(calls) == 2
+    assert [req["headers"]["authorization"] for req in session.requests[2:]] == [f"Bearer {token2}", f"Bearer {token2}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("utility_name", "tokens", "reuse_after", "refresh_after"),
+    [
+        ("Consolidated Edison (ConEd)", ["opaque-1", "opaque-2"], 899.0, 901.0),
+        ("Sacramento Municipal Utility District (SMUD)", [None, None], 899.0, 901.0),
+        # Short-lived 150s JWT preserves its 60s buffer (refreshes at 90s, not 900s).
+        (
+            "Consolidated Edison (ConEd)",
+            [_make_jwt({"exp": 1_000_150.0}), _make_jwt({"exp": 1_000_300.0})],
+            89.0,
+            91.0,
+        ),
+        # Clock-skewed / already-near-expiry JWT uses the 60s minimum floor.
+        (
+            "Consolidated Edison (ConEd)",
+            [_make_jwt({"exp": 1_000_010.0}), _make_jwt({"exp": 1_000_010.0})],
+            59.0,
+            61.0,
+        ),
+    ],
+)
+async def test_fallback_ttl_for_non_jwt_cookie_and_short_or_skewed_jwt(
+    monkeypatch: pytest.MonkeyPatch,
+    utility_name: str,
+    tokens: list[str | None],
+    reuse_after: float,
+    refresh_after: float,
+) -> None:
+    """Test opaque, cookie, short-lived JWT, and skewed-JWT sessions reuse until deadline and refresh after."""
+    mono = 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: 1_000_000.0)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
+    session = _QueueSession([MockResponse(payload={"ok": 1}), MockResponse(payload={"ok": 2})])
+    opower = _make_opower(session, utility_name)
+    calls = _patch_login(monkeypatch, opower, list(tokens))
+
+    await opower.async_login()
+    assert len(calls) == 1
+
+    # Before deadline: reuses session.
+    mono = 100.0 + reuse_after
+    await opower._async_get_request("https://example.opower.com/ei/test", {}, opower._get_headers())
+    assert len(calls) == 1
+
+    # Past deadline: proactively re-logins.
+    mono = 100.0 + refresh_after
+    await opower._async_get_request("https://example.opower.com/ei/test", {}, opower._get_headers())
+    assert len(calls) == 2
+    if tokens[1] is not None:
+        assert session.requests[1]["headers"]["authorization"] == f"Bearer {tokens[1]}"
+    else:
+        assert "authorization" not in session.requests[1]["headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["get", "graphql", "cookie"])
+async def test_http_401_reauthenticates_and_retries_once(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    """Test a 401 on GET, GraphQL, or cookie-based requests re-authenticates once and retries."""
+    now = 1_000_000.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+
+    token1 = _make_jwt({"exp": now + 1800, "seq": 1})
+    token2 = _make_jwt({"exp": now + 1800, "seq": 2})
+    session = _QueueSession([MockResponse(status=401, text="Unauthorized"), MockResponse(payload={"data": {"ok": True}})])
+    utility_name = "Sacramento Municipal Utility District (SMUD)" if kind == "cookie" else "Consolidated Edison (ConEd)"
+    opower = _make_opower(session, utility_name)
+    calls = _patch_login(monkeypatch, opower, [None, None] if kind == "cookie" else [token1, token2])
+
+    await opower.async_login()
+    if kind == "graphql":
+        result = await opower._async_post_graphql("query { test }", opower._get_headers())
+    else:
+        result = await opower._async_get_request("https://example.opower.com/ei/test", {}, opower._get_headers())
+
+    assert result == {"data": {"ok": True}}
+    assert len(calls) == 2
+    if kind == "cookie":
+        assert "authorization" not in session.requests[0]["headers"]
+        assert "authorization" not in session.requests[1]["headers"]
+    else:
+        assert session.requests[0]["headers"]["authorization"] == f"Bearer {token1}"
+        assert session.requests[1]["headers"]["authorization"] == f"Bearer {token2}"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_401_responses_share_single_relogin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test two concurrent requests hitting 401 trigger only one shared re-login."""
+    now = 1_000_000.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+
+    token1 = _make_jwt({"exp": now + 1800, "seq": 1})
+    token2 = _make_jwt({"exp": now + 1800, "seq": 2})
+
+    class _ConcurrentSession:
+        def __init__(self) -> None:
+            self._entered_401 = 0
+            self._both_saw_401 = asyncio.Event()
+
+        def get(self, url: str, **kwargs: Any) -> Any:
+            if kwargs["headers"]["authorization"] == f"Bearer {token1}":
+                self._entered_401 += 1
+                if self._entered_401 == 2:
+                    self._both_saw_401.set()
+
+                class _Delayed401(MockResponse):
+                    async def __aenter__(self_resp) -> MockResponse:
+                        await self._both_saw_401.wait()
+                        return self_resp
+
+                return _Delayed401(status=401, text="Unauthorized")
+            return MockResponse(payload={"url": url})
+
+    opower = _make_opower(_ConcurrentSession())
+    calls = _patch_login(monkeypatch, opower, [token1, token2])
+    await opower.async_login()
+
+    r1, r2 = await asyncio.gather(
+        opower._async_get_request("https://cned.opower.com/ei/a", {}, opower._get_headers()),
+        opower._async_get_request("https://cned.opower.com/ei/b", {}, opower._get_headers()),
+    )
+    assert (r1, r2) == ({"url": "https://cned.opower.com/ei/a"}, {"url": "https://cned.opower.com/ei/b"})
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("statuses", "expected_logins"), [([401, 401], 2), ([403], 1), ([500], 1)])
+async def test_401_no_infinite_retry_and_403_500_no_relogin(
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    expected_logins: int,
+) -> None:
+    """Test second 401 raises ApiException and 403/500 do not trigger re-login."""
+    now = 1_000_000.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+
+    opower = _make_opower(_QueueSession([MockResponse(status=s, text="err") for s in statuses]))
+    calls = _patch_login(monkeypatch, opower, [_make_jwt({"exp": now + 1800})])
+    await opower.async_login()
+
+    with pytest.raises(ApiException) as exc_info:
+        await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers())
+
+    assert exc_info.value.status == statuses[-1]
+    assert len(calls) == expected_logins
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_cls", [InvalidAuth, CannotConnect])
+async def test_relogin_error_propagates_and_clears_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    error_cls: type[Exception],
+) -> None:
+    """Test reactive re-login errors propagate directly and clear the stale session deadline."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
+    token1 = _make_jwt({"exp": now + 1800, "seq": 1})
+    token2 = _make_jwt({"exp": now + 3600, "seq": 2})
+    session = _QueueSession([MockResponse(status=401, text="Unauthorized"), MockResponse(payload={"ok": True})])
+    opower = _make_opower(session)
+    calls = _patch_login(monkeypatch, opower, [token1, error_cls("auth failed"), token2])
+    await opower.async_login()
+
+    with pytest.raises(error_cls):
+        await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers())
+    assert opower._session_deadline is None
+
+    # Next request re-authenticates immediately without sending a doomed request with token1.
+    assert await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers()) == {"ok": True}
+    assert len(calls) == 3
+    assert len(session.requests) == 2
+    assert session.requests[1]["headers"]["authorization"] == f"Bearer {token2}"
+
+
+@pytest.mark.asyncio
+async def test_direct_access_token_without_login_does_not_reauth_on_401(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test callers setting _access_token without async_login do not trigger utility.async_login on 401."""
+    session = _QueueSession([MockResponse(status=401, text="Unauthorized")])
+    opower = _make_opower(session)
+    opower._access_token = "direct-token"  # noqa: S105
+    calls = _patch_login(monkeypatch, opower, ["unexpected"])
+
+    with pytest.raises(ApiException) as exc_info:
+        await opower._async_get_request("https://cned.opower.com/ei/test", {}, opower._get_headers())
+
+    assert exc_info.value.status == 401
+    assert len(calls) == 0
+    assert session.requests[0]["headers"]["authorization"] == "Bearer direct-token"
+
+
+@pytest.mark.asyncio
+async def test_per_account_tokens_proactive_and_401_refresh_without_deadlock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test per-account tokens support proactive expiry, 401 header refresh, and nested 401 without deadlock."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
+    cust1 = "11111111-1111-1111-1111-111111111111"
+    cust2 = "22222222-2222-2222-2222-222222222222"
+    rounds = [
+        (_make_jwt({"exp": now + 600, "c": 1, "r": 1}), _make_jwt({"exp": now + 1800, "c": 2, "r": 1})),
+        (_make_jwt({"exp": now + 3600, "c": 1, "r": 2}), _make_jwt({"exp": now + 3600, "c": 2, "r": 2})),
+        (_make_jwt({"exp": now + 5400, "c": 1, "r": 3}), _make_jwt({"exp": now + 5400, "c": 2, "r": 3})),
+    ]
+    cust_responses = [
+        MockResponse(payload={"customers": [{"uuid": cust1, "utilityAccounts": []}]}),
+        MockResponse(payload={"customers": [{"uuid": cust2, "utilityAccounts": []}]}),
+    ]
+    session = _QueueSession(
+        [
+            # Round 1 login
+            *cust_responses,
+            # Request at +550s (past earliest deadline 540s) -> round 2 login, then succeeds with r2 cust2 token
+            *cust_responses,
+            MockResponse(payload={"ok": "proactive"}),
+            # Next request for cust2 gets 401 -> round 3 login (with a nested 401 that must not deadlock), then retries
+            MockResponse(status=401, text="expired"),
+            *cust_responses,
+            MockResponse(status=401, text="bad third token"),
+            MockResponse(payload={"ok": "retried"}),
+        ]
+    )
+    opower = _make_opower(session, "Pacific Gas and Electric Company (PG&E)")
+    login_round = 0
+
+    async def fake_login(*_args: object) -> str:
+        nonlocal login_round
+        login_round += 1
+        return rounds[login_round - 1][0]
+
+    async def fake_iter_tokens(*_args: object) -> Any:
+        tokens: tuple[str, ...] = rounds[login_round - 1]
+        if login_round == 3:
+            tokens = (*tokens, "", "bad-third-token")
+        for tok in tokens:
+            yield tok
+
+    monkeypatch.setattr(opower.utility, "async_login", fake_login)
+    monkeypatch.setattr(opower.utility, "async_iter_account_tokens", fake_iter_tokens)
+
+    await opower.async_login()
+    assert login_round == 1
+
+    # Past earliest per-account deadline (550 >= 540): proactively refreshes and sends round 2 cust2 token.
+    now += 550.0
+    mono += 550.0
+    assert await opower._async_get_request("https://pge.opower.com/ei/test", {}, opower._get_headers(cust2)) == {
+        "ok": "proactive"
+    }
+    assert login_round == 2
+    assert session.requests[4]["headers"]["authorization"] == f"Bearer {rounds[1][1]}"
+
+    # Reactive 401 triggers round 3 login (including nested 401 inside login) and retries with round 3 cust2 token.
+    assert await opower._async_get_request("https://pge.opower.com/ei/test", {}, opower._get_headers(cust2)) == {
+        "ok": "retried"
+    }
+    assert login_round == 3
+    assert session.requests[5]["headers"]["authorization"] == f"Bearer {rounds[1][1]}"
+    assert session.requests[9]["headers"]["authorization"] == f"Bearer {rounds[2][1]}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_factory", [lambda: InvalidAuth("bad creds"), lambda: MfaChallenge("mfa", Mock(spec=MfaHandlerBase))]
+)
+async def test_optional_enrichment_helpers_propagate_auth_and_mfa_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    error_factory: Callable[[], Exception],
+) -> None:
+    """Test _async_get_usage_after and _async_add_import_export propagate InvalidAuth and MfaChallenge."""
+    tz = ZoneInfo("America/New_York")
+    account = _realtime_account()
+    read = CostRead(
+        start_time=datetime(2026, 9, 1, 0, 0, tzinfo=tz),
+        end_time=datetime(2026, 9, 1, 1, 0, tzinfo=tz),
+        consumption=1.0,
+        provided_cost=0.2,
+    )
+    opower = _make_opower(_QueueSession([]))
+
+    async def fail_dated(*_args: object, **_kwargs: object) -> list[Any]:
+        raise error_factory()
+
+    async def fail_registers(*_args: object, **_kwargs: object) -> dict[Any, Any]:
+        raise error_factory()
+
+    monkeypatch.setattr(opower, "_async_get_dated_data", fail_dated)
+    monkeypatch.setattr(opower, "async_get_interval_register_reads", fail_registers)
+
+    err_type = type(error_factory())
+    with pytest.raises(err_type):
+        await opower._async_get_usage_after(account, AggregateType.HOUR, read, datetime(2026, 9, 2, 0, 0, tzinfo=tz), tz)
+
+    with pytest.raises(err_type):
+        await opower._async_add_import_export(account, AggregateType.HOUR, [read])
+
+
+@pytest.mark.asyncio
+async def test_realtime_usage_does_not_fallback_on_relogin_cannot_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test CannotConnect from re-authentication propagates without falling back to legacy REST."""
+    now, mono = 1_000_000.0, 100.0
+    monkeypatch.setattr("opower.opower.time.time", lambda: now)
+    monkeypatch.setattr("opower.opower.time.monotonic", lambda: mono)
+
+    session = _QueueSession([])
+    opower = _make_opower(session)
+    calls = _patch_login(monkeypatch, opower, [_make_jwt({"exp": now + 1800}), CannotConnect("login down")])
+
+    await opower.async_login()
+    assert len(calls) == 1
+
+    # Expire the session so the GraphQL realtime request triggers a proactive re-login that fails.
+    now += 1800.0
+    mono += 1800.0
+    with pytest.raises(CannotConnect, match="login down"):
+        await opower.async_get_realtime_usage_reads(_realtime_account())
+
+    assert len(calls) == 2
+    assert session.requests == []
