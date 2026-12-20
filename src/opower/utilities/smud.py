@@ -18,11 +18,16 @@
 # -mime-type:image`
 #
 # Test with:
-# `python src/demo.py --utility smud --username mysmudloginemail@example.com --password "mypassword" -v`
+# `python -m opower --utility smud --username mysmudloginemail@example.com -v`
+#
+# Logins linked to several SMUD accounts get an account selection page after sign-in.
+# Opower then only serves the selected account. To choose it, pass the SMUD account number
+# in login_data, e.g. `--login_data_file smud.json` with `{"account_number": "1234567"}`.
+# Without a choice, the first listed account whose energy usage page is available is used.
 
 import logging
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qs
 
 from aiohttp import ClientResponse, ClientSession
@@ -104,6 +109,19 @@ class SMUDOktaResponseSamlResponseValueParser(HTMLParser):
 
 SMUD_HOST = "myaccount.smud.org"
 SMUD_ACCOUNT_SELECTION_PATH = "/signin/accountselection"
+SMUD_ACCOUNT_SELECTION_URL = f"https://{SMUD_HOST}{SMUD_ACCOUNT_SELECTION_PATH}"
+SMUD_ENERGY_USAGE_URL = f"https://{SMUD_HOST}/manage/opowerresidential/energyusage"
+# Where the energy usage page sends an account it is not offered for, e.g. a closed account.
+SMUD_FEATURE_UNAVAILABLE_PATH = "/manage/user/featureunavailable"
+# login_data key holding the SMUD account number to select.
+LOGIN_DATA_ACCOUNT_NUMBER = "account_number"
+
+
+class SMUDAccount(NamedTuple):
+    """An account listed on SMUD's account selection page."""
+
+    number: str
+    type: str | None
 
 
 def is_smud_account_selection_url(url: URL) -> bool:
@@ -122,7 +140,7 @@ class SMUDAccountSelectionParser(HTMLParser):
         """Initialize."""
         super().__init__()
         self.form: Form | None = None
-        self.accounts: list[tuple[str, str | None]] = []
+        self.accounts: list[SMUDAccount] = []
         self._in_select_form = False
 
     @property
@@ -146,8 +164,8 @@ class SMUDAccountSelectionParser(HTMLParser):
         elif tag == "input" and self._in_select_form and self.form is not None:
             self.form.add_input(attr_map)
         number = attr_map.get("data-account-number")
-        if number and all(known != number for known, _ in self.accounts):
-            self.accounts.append((number, attr_map.get("data-account-type")))
+        if number and all(known.number != number for known in self.accounts):
+            self.accounts.append(SMUDAccount(number, attr_map.get("data-account-type")))
 
     def handle_endtag(self, tag: str) -> None:
         """Track leaving a form."""
@@ -173,6 +191,10 @@ class SMUD(UtilityBase):
         super().__init__()
         # Store cookies so we can log what is new after each request.
         self.cookies: dict[str, list[str]] = {}
+        # Accounts listed on SMUD's account selection page at the last login (empty for single-account
+        # logins), and the one selected. Callers can offer these as the choice for login_data.
+        self.accounts: list[SMUDAccount] = []
+        self.selected_account: SMUDAccount | None = None
 
     @staticmethod
     def name() -> str:
@@ -245,22 +267,9 @@ class SMUD(UtilityBase):
 
         await self.log_response(login_response, session)
 
-        await self.async_check_login_response(session, login_response)
-
-        smud_energyusage_page_url = "https://myaccount.smud.org/manage/opowerresidential/energyusage"
-
-        _LOGGER.debug("Opening SMUD energy usage page: %s", smud_energyusage_page_url)
-
-        # Visit the Energy Usage page
-        energyusage_response = await session.get(
-            smud_energyusage_page_url,
-            headers={"User-Agent": USER_AGENT},
-            raise_for_status=True,
+        okta_login_2_url = await self.async_check_login_response(
+            session, login_response, str(login_data.get(LOGIN_DATA_ACCOUNT_NUMBER) or "").strip() or None
         )
-
-        await self.log_response(energyusage_response, session)
-
-        okta_login_2_url = self.get_okta_url_from_response_redirect(energyusage_response)
 
         _LOGGER.debug("Fetching second OKTA login page: %s", okta_login_2_url)
 
@@ -347,41 +356,121 @@ class SMUD(UtilityBase):
 
         return
 
-    async def async_check_login_response(self, session: ClientSession, login_response: ClientResponse) -> None:
-        """Raise on bad credentials and select an account if SMUD asks for one."""
+    async def async_check_login_response(
+        self, session: ClientSession, login_response: ClientResponse, account_number: str | None = None
+    ) -> str:
+        """Raise on bad credentials, select an account if SMUD asks for one, and return the Okta URL to open next."""
         login_response_body = await login_response.text()
         if "could not be authenticated" in login_response_body:
             raise InvalidAuth("Username/Password are invalid")
 
+        self.accounts = []
+        self.selected_account = None
+
         # Logins with more than one account land on an account selection page.
         # Until an account is selected, the energy usage page redirects back to sign-in.
         if is_smud_account_selection_url(login_response.url):
-            await self.async_select_account(session, login_response_body)
+            return await self.async_select_account(session, login_response_body, account_number)
 
-    async def async_select_account(self, session: ClientSession, account_selection_html: str) -> None:
-        """Select an account on SMUD's account selection page (the first listed one)."""
+        okta_url = await self.async_open_energy_usage(session)
+        if okta_url is None:
+            raise CannotConnect("The SMUD energy usage page is not available for this account")
+        return okta_url
+
+    async def async_select_account(
+        self, session: ClientSession, account_selection_html: str, account_number: str | None = None
+    ) -> str:
+        """Select an account on SMUD's account selection page and return the Okta URL to open next.
+
+        Opower only serves the selected account. With account_number, that account is selected.
+        Otherwise the listed accounts are tried in page order, skipping those whose energy usage
+        page is unavailable (e.g. closed accounts, which SMUD keeps listing).
+        """
+        parser = self._parse_account_selection(account_selection_html)
+        self.accounts = list(parser.accounts)
+
+        if account_number is None:
+            candidates = self.accounts
+        else:
+            candidates = [account for account in self.accounts if account.number == account_number]
+            if not candidates:
+                raise CannotConnect(
+                    f"SMUD account number ending in {account_number[-4:]} is not on this login, "
+                    f"it has accounts ending in {', '.join(account.number[-4:] for account in self.accounts)}"
+                )
+
+        for index, account in enumerate(candidates):
+            if index > 0:
+                # The previous account was selected, so go back to the selection page for a fresh form.
+                parser = await self._async_reopen_account_selection(session)
+            await self._async_post_account_selection(session, parser, account)
+            okta_url = await self.async_open_energy_usage(session)
+            if okta_url is not None:
+                self.selected_account = account
+                # INFO so that users with several accounts can see which one is imported and how to change it.
+                # NB: these are SMUD's account numbers; Opower identifies the account by its own, different number.
+                _LOGGER.info(
+                    "SMUD login has accounts ending in %s, using the account ending in %s; "
+                    "set login_data[%r] to the SMUD account number to choose another",
+                    ", ".join(listed.number[-4:] for listed in self.accounts),
+                    account.number[-4:],
+                    LOGIN_DATA_ACCOUNT_NUMBER,
+                )
+                return okta_url
+            _LOGGER.info("SMUD account ending in %s has no energy usage page (e.g. a closed account)", account.number[-4:])
+
+        if account_number is not None:
+            raise CannotConnect(f"The SMUD energy usage page is not available for the account ending in {account_number[-4:]}")
+        raise CannotConnect(f"The SMUD energy usage page is not available for any of the {len(self.accounts)} accounts")
+
+    async def async_open_energy_usage(self, session: ClientSession) -> str | None:
+        """Open the energy usage page and return the Okta URL it redirects to.
+
+        Return None when SMUD does not offer the page for the selected account.
+        """
+        _LOGGER.debug("Opening SMUD energy usage page: %s", SMUD_ENERGY_USAGE_URL)
+        async with session.get(
+            SMUD_ENERGY_USAGE_URL,
+            headers={"User-Agent": USER_AGENT},
+            raise_for_status=True,
+        ) as energyusage_response:
+            await self.log_response(energyusage_response, session)
+            if energyusage_response.url.path.rstrip("/").lower() == SMUD_FEATURE_UNAVAILABLE_PATH:
+                return None
+            return self.get_okta_url_from_response_redirect(energyusage_response)
+
+    @staticmethod
+    def _parse_account_selection(account_selection_html: str) -> SMUDAccountSelectionParser:
         parser = SMUDAccountSelectionParser()
         parser.feed(account_selection_html)
         parser.close()
         if not parser.form_action or not parser.accounts:
             raise CannotConnect("Could not parse the SMUD account selection page")
+        return parser
 
-        account_number, account_type = parser.accounts[0]
-        # INFO so that users with several accounts can see which one was selected.
-        # NB: this is SMUD's account number; Opower identifies the account by its own, different number.
-        _LOGGER.info(
-            "SMUD login has %d accounts, selecting the first listed, SMUD account number ending in %s",
-            len(parser.accounts),
-            account_number[-4:],
-        )
+    async def _async_reopen_account_selection(self, session: ClientSession) -> SMUDAccountSelectionParser:
+        async with session.get(
+            SMUD_ACCOUNT_SELECTION_URL,
+            headers={"User-Agent": USER_AGENT},
+            raise_for_status=True,
+        ) as selection_page:
+            await self.log_response(selection_page, session)
+            if not is_smud_account_selection_url(selection_page.url):
+                raise CannotConnect(
+                    f"Could not return to the SMUD account selection page, it redirected to {selection_page.url.path}"
+                )
+            return self._parse_account_selection(await selection_page.text())
 
+    async def _async_post_account_selection(
+        self, session: ClientSession, parser: SMUDAccountSelectionParser, account: SMUDAccount
+    ) -> None:
         data = dict(parser.form_fields)
-        data["SelectedAccountNumber"] = account_number
-        if account_type:
-            data["SelectedAccountType"] = account_type
+        data["SelectedAccountNumber"] = account.number
+        if account.type:
+            data["SelectedAccountType"] = account.type
 
         async with session.post(
-            str(URL(f"https://{SMUD_HOST}/").join(URL(parser.form_action))),
+            str(URL(f"https://{SMUD_HOST}/").join(URL(str(parser.form_action)))),
             data=data,
             headers={"User-Agent": USER_AGENT},
             raise_for_status=True,

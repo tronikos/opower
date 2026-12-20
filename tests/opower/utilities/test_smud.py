@@ -13,6 +13,8 @@ from yarl import URL
 from opower.exceptions import CannotConnect, InvalidAuth
 from opower.utilities.smud import (
     SMUD,
+    SMUD_ENERGY_USAGE_URL,
+    SMUDAccount,
     SMUDAccountSelectionParser,
     SMUDLoginParser,
     SMUDOktaResponseSamlResponseValueParser,
@@ -135,6 +137,9 @@ ACCOUNT_SELECTION_HTML = """
 """
 
 ACCOUNT_SELECTION_URL = "https://myaccount.smud.org/signin/accountselection"
+OKTA_TARGET = "https://smud.okta.com/app/smud_opower_1/abc/sso/saml?RelayState=x"
+FEATURE_UNAVAILABLE_URL = "https://myaccount.smud.org/manage/user/featureunavailable"
+DASHBOARD_URL = "https://myaccount.smud.org/manage/dashboard"
 
 
 class FakeResponse(MockResponse):
@@ -145,6 +150,37 @@ class FakeResponse(MockResponse):
         super().__init__(real_url=url, **kwargs)
         self.url = URL(url)
         self.history = history
+
+
+def okta_redirect() -> "FakeResponse":
+    """Return an energy usage response that went through Okta's sessionCookieRedirect, as for an available account."""
+    okta_hop = f"https://smud.okta.com/login/sessionCookieRedirect?token=t&redirectUrl={URL(OKTA_TARGET)!s}"
+    return FakeResponse(
+        url=OKTA_TARGET,
+        history=(FakeResponse(url=SMUD_ENERGY_USAGE_URL), FakeResponse(url=str(URL(okta_hop)))),
+    )
+
+
+def feature_unavailable() -> "FakeResponse":
+    """Return an energy usage response for an account SMUD does not offer the page for."""
+    return FakeResponse(url=FEATURE_UNAVAILABLE_URL, history=(FakeResponse(url=SMUD_ENERGY_USAGE_URL),))
+
+
+class SequenceSession(MockSession):
+    """MockSession that serves a URL's responses in order, for URLs requested more than once."""
+
+    def __init__(self, responses: dict[str, list[FakeResponse]]) -> None:
+        """Serve each URL's responses in order."""
+        super().__init__({})
+        self.queues = responses
+
+    def _handle(self, method: str, url: str, **kwargs: Any) -> MockResponse:
+        self.requests.append({"method": method, "url": url, **kwargs})
+        return self.queues[url].pop(0)
+
+    def posted_accounts(self) -> list[str]:
+        """Return the account numbers posted to the selection page, in order."""
+        return [r["data"]["SelectedAccountNumber"] for r in self.requests if r["method"] == "POST"]
 
 
 def make_smud() -> SMUD:
@@ -245,23 +281,43 @@ class TestSMUDAccountSelection(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], session.requests)
 
     async def test_single_account_passthrough(self) -> None:
-        """A login that does not land on the selection page posts nothing."""
-        session = MockSession({})
-        login_response = FakeResponse(url="https://myaccount.smud.org/manage/dashboard", text="<html></html>")
-        await make_smud().async_check_login_response(session, login_response)  # type: ignore[arg-type]
-        self.assertEqual([], session.requests)
+        """A login that does not land on the selection page posts nothing and goes on to Okta."""
+        session = MockSession({SMUD_ENERGY_USAGE_URL: okta_redirect()})
+        login_response = FakeResponse(url=DASHBOARD_URL, text="<html></html>")
+        smud = make_smud()
+        okta_url = await smud.async_check_login_response(session, login_response)  # type: ignore[arg-type]
+        self.assertEqual(OKTA_TARGET, okta_url)
+        self.assertEqual([("GET", SMUD_ENERGY_USAGE_URL)], [(r["method"], r["url"]) for r in session.requests])
+        self.assertEqual([], smud.accounts)
+        self.assertIsNone(smud.selected_account)
+
+    async def test_single_account_unavailable(self) -> None:
+        """A single-account login whose energy usage page is unavailable raises CannotConnect."""
+        session = MockSession({SMUD_ENERGY_USAGE_URL: feature_unavailable()})
+        login_response = FakeResponse(url=DASHBOARD_URL, text="<html></html>")
+        with self.assertRaisesRegex(CannotConnect, "not available for this account"):
+            await make_smud().async_check_login_response(session, login_response)  # type: ignore[arg-type]
 
     async def test_multi_account_posts_first_account(self) -> None:
         """The selection page is submitted with the first account and the form's own fields."""
-        session = MockSession({ACCOUNT_SELECTION_URL: FakeResponse(url="https://myaccount.smud.org/manage/dashboard")})
+        session = MockSession({ACCOUNT_SELECTION_URL: FakeResponse(url=DASHBOARD_URL), SMUD_ENERGY_USAGE_URL: okta_redirect()})
         for path in ("/signin/accountselection", "/signin/accountselection/", "/SignIn/AccountSelection"):
             with self.subTest(path=path):
                 session.requests.clear()
                 login_response = FakeResponse(url=f"https://myaccount.smud.org{path}", text=ACCOUNT_SELECTION_HTML)
+                smud = make_smud()
                 with self.assertLogs("opower.utilities.smud", level="INFO") as logs:
-                    await make_smud().async_check_login_response(session, login_response)  # type: ignore[arg-type]
-                self.assertIn("ending in 2233", logs.output[0])
-                self.assertEqual(1, len(session.requests))
+                    okta_url = await smud.async_check_login_response(session, login_response)  # type: ignore[arg-type]
+                self.assertEqual(OKTA_TARGET, okta_url)
+                self.assertIn("using the account ending in 2233", logs.output[0])
+                self.assertEqual(SMUDAccount("1111222233", "Residential"), smud.selected_account)
+                self.assertEqual(
+                    [SMUDAccount("1111222233", "Residential"), SMUDAccount("4444555566", "Residential")], smud.accounts
+                )
+                self.assertEqual(
+                    [("POST", ACCOUNT_SELECTION_URL), ("GET", SMUD_ENERGY_USAGE_URL)],
+                    [(r["method"], r["url"]) for r in session.requests],
+                )
                 request = session.requests[0]
                 self.assertEqual("POST", request["method"])
                 self.assertEqual(ACCOUNT_SELECTION_URL, request["url"])
@@ -281,7 +337,7 @@ class TestSMUDAccountSelection(unittest.IsolatedAsyncioTestCase):
             '<form action="/signin/accountselection"><input name="SelectedAccountType" value="X"/></form>'
             '<div data-account-number="1111222233"></div>'
         )
-        session = MockSession({ACCOUNT_SELECTION_URL: FakeResponse(url="https://myaccount.smud.org/manage/dashboard")})
+        session = MockSession({ACCOUNT_SELECTION_URL: FakeResponse(url=DASHBOARD_URL), SMUD_ENERGY_USAGE_URL: okta_redirect()})
         await make_smud().async_select_account(session, html)  # type: ignore[arg-type]
         self.assertEqual({"SelectedAccountType": "X", "SelectedAccountNumber": "1111222233"}, session.requests[0]["data"])
 
@@ -304,6 +360,104 @@ class TestSMUDAccountSelection(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(CannotConnect, "Could not parse"):
                     await make_smud().async_select_account(session, html)  # type: ignore[arg-type]
                 self.assertEqual([], session.requests)
+
+    async def test_skips_unavailable_account(self) -> None:
+        """An account without an energy usage page (e.g. closed) is skipped for the next listed one."""
+        session = SequenceSession(
+            {
+                ACCOUNT_SELECTION_URL: [
+                    FakeResponse(url=DASHBOARD_URL),
+                    FakeResponse(url=ACCOUNT_SELECTION_URL, text=ACCOUNT_SELECTION_HTML.replace("TOKEN", "TOKEN2")),
+                    FakeResponse(url=DASHBOARD_URL),
+                ],
+                SMUD_ENERGY_USAGE_URL: [feature_unavailable(), okta_redirect()],
+            }
+        )
+        smud = make_smud()
+        okta_url = await smud.async_select_account(session, ACCOUNT_SELECTION_HTML)  # type: ignore[arg-type]
+        self.assertEqual(OKTA_TARGET, okta_url)
+        self.assertEqual(["1111222233", "4444555566"], session.posted_accounts())
+        self.assertEqual(
+            [
+                ("POST", ACCOUNT_SELECTION_URL),
+                ("GET", SMUD_ENERGY_USAGE_URL),
+                ("GET", ACCOUNT_SELECTION_URL),
+                ("POST", ACCOUNT_SELECTION_URL),
+                ("GET", SMUD_ENERGY_USAGE_URL),
+            ],
+            [(r["method"], r["url"]) for r in session.requests],
+        )
+        # The second selection uses the reopened page's form, not the stale one.
+        self.assertEqual("TOKEN2", session.requests[3]["data"]["__RequestVerificationToken"])
+        self.assertEqual(SMUDAccount("4444555566", "Residential"), smud.selected_account)
+
+    async def test_no_available_account(self) -> None:
+        """When no listed account has an energy usage page, CannotConnect says so."""
+        session = SequenceSession(
+            {
+                ACCOUNT_SELECTION_URL: [
+                    FakeResponse(url=DASHBOARD_URL),
+                    FakeResponse(url=ACCOUNT_SELECTION_URL, text=ACCOUNT_SELECTION_HTML),
+                    FakeResponse(url=DASHBOARD_URL),
+                ],
+                SMUD_ENERGY_USAGE_URL: [feature_unavailable(), feature_unavailable()],
+            }
+        )
+        smud = make_smud()
+        with self.assertRaisesRegex(CannotConnect, "not available for any of the 2 accounts"):
+            await smud.async_select_account(session, ACCOUNT_SELECTION_HTML)  # type: ignore[arg-type]
+        self.assertIsNone(smud.selected_account)
+
+    async def test_reopen_selection_page_fails(self) -> None:
+        """If SMUD does not show the selection page again, CannotConnect names where it went."""
+        session = SequenceSession(
+            {
+                ACCOUNT_SELECTION_URL: [FakeResponse(url=DASHBOARD_URL), FakeResponse(url=DASHBOARD_URL)],
+                SMUD_ENERGY_USAGE_URL: [feature_unavailable()],
+            }
+        )
+        with self.assertRaisesRegex(CannotConnect, "Could not return to the SMUD account selection page"):
+            await make_smud().async_select_account(session, ACCOUNT_SELECTION_HTML)  # type: ignore[arg-type]
+
+    async def test_chosen_account(self) -> None:
+        """With an account number, that account is selected directly, even if it is not listed first."""
+        session = SequenceSession(
+            {ACCOUNT_SELECTION_URL: [FakeResponse(url=DASHBOARD_URL)], SMUD_ENERGY_USAGE_URL: [okta_redirect()]}
+        )
+        smud = make_smud()
+        okta_url = await smud.async_select_account(session, ACCOUNT_SELECTION_HTML, "4444555566")  # type: ignore[arg-type]
+        self.assertEqual(OKTA_TARGET, okta_url)
+        self.assertEqual(["4444555566"], session.posted_accounts())
+        self.assertEqual(SMUDAccount("4444555566", "Residential"), smud.selected_account)
+
+    async def test_chosen_account_unavailable(self) -> None:
+        """A chosen account without an energy usage page raises CannotConnect instead of using another one."""
+        session = SequenceSession(
+            {ACCOUNT_SELECTION_URL: [FakeResponse(url=DASHBOARD_URL)], SMUD_ENERGY_USAGE_URL: [feature_unavailable()]}
+        )
+        with self.assertRaisesRegex(CannotConnect, "not available for the account ending in 5566"):
+            await make_smud().async_select_account(session, ACCOUNT_SELECTION_HTML, "4444555566")  # type: ignore[arg-type]
+        self.assertEqual(["4444555566"], session.posted_accounts())
+
+    async def test_chosen_account_not_listed(self) -> None:
+        """A chosen account that is not on the login raises CannotConnect listing the accounts, without posting."""
+        session = SequenceSession({})
+        smud = make_smud()
+        with self.assertRaisesRegex(
+            CannotConnect, "ending in 9999 is not on this login, it has accounts ending in 2233, 5566"
+        ):
+            await smud.async_select_account(session, ACCOUNT_SELECTION_HTML, "0000009999")  # type: ignore[arg-type]
+        self.assertEqual([], session.requests)
+        self.assertEqual(2, len(smud.accounts))
+
+    async def test_account_number_from_login_data(self) -> None:
+        """async_check_login_response passes the chosen account through to the selection."""
+        session = SequenceSession(
+            {ACCOUNT_SELECTION_URL: [FakeResponse(url=DASHBOARD_URL)], SMUD_ENERGY_USAGE_URL: [okta_redirect()]}
+        )
+        login_response = FakeResponse(url=ACCOUNT_SELECTION_URL, text=ACCOUNT_SELECTION_HTML)
+        await make_smud().async_check_login_response(session, login_response, "4444555566")  # type: ignore[arg-type]
+        self.assertEqual(["4444555566"], session.posted_accounts())
 
 
 class TestSMUDGetOktaUrl(unittest.TestCase):
