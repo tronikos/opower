@@ -2,17 +2,22 @@
 
 import os
 import unittest
+from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
 from dotenv import load_dotenv
 from yarl import URL
 
+from opower.exceptions import CannotConnect, InvalidAuth
 from opower.utilities.smud import (
     SMUD,
+    SMUDAccountSelectionParser,
     SMUDLoginParser,
     SMUDOktaResponseSamlResponseValueParser,
 )
+from tests.mock_http import MockResponse, MockSession
 
 REQUEST_VERIFICATION_TOKEN_HTML_FILENAME = os.path.join(os.path.dirname(__file__), "smud/myAccountResponse.html")
 OKTA_SAML_RESPONSE_HTML_FILENAME = os.path.join(os.path.dirname(__file__), "smud/smudOkta.html")
@@ -108,3 +113,225 @@ class TestSMUDOktaResponseSamlResponseValueParser(unittest.TestCase):
         parser = SMUDOktaResponseSamlResponseValueParser()
         parser.feed("<html><body>Login failed</body></html>")
         self.assertIsNone(parser.saml_response)
+
+
+# A trimmed stand-in for SMUD's account selection page: one form posting to
+# /signin/accountselection, an unrelated search form, and one entry per account.
+ACCOUNT_SELECTION_HTML = """
+<html><body>
+<form action="/search" method="get"><input name="q" value="ignored"/></form>
+<form action="/signin/accountselection" method="post">
+  <input name="__RequestVerificationToken" type="hidden" value="TOKEN"/>
+  <input name="SelectedAccountNumber" type="hidden" value=""/>
+  <input name="SelectedAccountType" type="hidden" value=""/>
+  <input name="RememberChoice" type="checkbox" value="true"/>
+  <input name="Continue" type="submit" value="Continue"/>
+  <input name="Cancel" type="submit" value="Cancel"/>
+  <input name="Reset" type="reset" value="Reset"/>
+  <button type="button" data-account-number="1111222233" data-account-type="Residential">Home</button>
+  <button type="button" data-account-number="4444555566" data-account-type="Commercial">Shop</button>
+</form>
+</body></html>
+"""
+
+ACCOUNT_SELECTION_URL = "https://myaccount.smud.org/signin/accountselection"
+
+
+class FakeResponse(MockResponse):
+    """MockResponse with the url and history attributes smud.py reads."""
+
+    def __init__(self, *, url: str, history: tuple["FakeResponse", ...] = (), **kwargs: Any) -> None:
+        """Set the final url and the intermediate redirect responses."""
+        super().__init__(real_url=url, **kwargs)
+        self.url = URL(url)
+        self.history = history
+
+
+def make_smud() -> SMUD:
+    """Return a SMUD instance whose response logging is a no-op (MockSession has no cookie jar)."""
+    smud = SMUD()
+    smud.log_response = AsyncMock()  # type: ignore[method-assign]
+    return smud
+
+
+class TestSMUDAccountSelectionParser(unittest.TestCase):
+    """Test parsing SMUD's account selection page."""
+
+    def parse(self, html: str) -> SMUDAccountSelectionParser:
+        """Feed html to a new parser."""
+        parser = SMUDAccountSelectionParser()
+        parser.feed(html)
+        parser.close()
+        return parser
+
+    def test_multiple_accounts(self) -> None:
+        """All accounts are listed in page order, each once, with their type."""
+        parser = self.parse(ACCOUNT_SELECTION_HTML + '<a data-account-number="1111222233">again</a>')
+        self.assertEqual("/signin/accountselection", parser.form_action)
+        self.assertEqual(
+            [("1111222233", "Residential"), ("4444555566", "Commercial")],
+            parser.accounts,
+        )
+
+    def test_fields_follow_browser_submission_rules(self) -> None:
+        """Unchecked boxes, reset buttons and all but the first submit button are not submitted."""
+        parser = self.parse(ACCOUNT_SELECTION_HTML)
+        self.assertEqual(
+            {
+                "__RequestVerificationToken": "TOKEN",
+                "SelectedAccountNumber": "",
+                "SelectedAccountType": "",
+                "Continue": "Continue",
+            },
+            parser.form_fields,
+        )
+
+    def test_only_first_selection_form_is_used(self) -> None:
+        """A second form posting to the selection page does not mix in its fields."""
+        parser = self.parse(
+            '<form action="/signin/accountselection"><input name="a" value="1"/></form>'
+            '<form action="/signin/accountselection/"><input name="b" value="2"/></form>'
+        )
+        self.assertEqual("/signin/accountselection", parser.form_action)
+        self.assertEqual({"a": "1"}, parser.form_fields)
+
+    def test_action_variants(self) -> None:
+        """Absolute, trailing-slash and differently-cased actions on SMUD's host are recognized."""
+        for action in (
+            "https://myaccount.smud.org/signin/accountselection",
+            "/SignIn/AccountSelection/",
+            "/signin/accountselection?returnUrl=%2F",
+        ):
+            with self.subTest(action=action):
+                parser = self.parse(f'<form action="{action}"><input name="a" value="1"/></form>')
+                self.assertEqual(action, parser.form_action)
+                self.assertEqual({"a": "1"}, parser.form_fields)
+
+    def test_ignores_other_hosts_and_malformed_actions(self) -> None:
+        """Forms posting elsewhere, or with an unparsable action, are not the selection form."""
+        for action in (
+            "https://evil.example.com/signin/accountselection",
+            "http://[invalid/signin/accountselection",
+            "",
+        ):
+            with self.subTest(action=action):
+                parser = self.parse(f'<form action="{action}"><input name="a" value="1"/></form>')
+                self.assertIsNone(parser.form_action)
+                self.assertEqual({}, parser.form_fields)
+
+    def test_missing_form_or_accounts(self) -> None:
+        """A page without the form or without accounts yields nothing to submit."""
+        no_form = self.parse('<div data-account-number="1111222233"></div>')
+        self.assertIsNone(no_form.form_action)
+        self.assertEqual([("1111222233", None)], no_form.accounts)
+
+        no_accounts = self.parse('<form action="/signin/accountselection"><input name="a" value="1"/></form>')
+        self.assertEqual("/signin/accountselection", no_accounts.form_action)
+        self.assertEqual([], no_accounts.accounts)
+
+
+class TestSMUDAccountSelection(unittest.IsolatedAsyncioTestCase):
+    """Test async_check_login_response and async_select_account."""
+
+    async def test_invalid_credentials(self) -> None:
+        """SMUD's error text raises InvalidAuth before anything else is requested."""
+        session = MockSession({})
+        login_response = FakeResponse(
+            url="https://myaccount.smud.org/",
+            text="Your user ID or password could not be authenticated.",
+        )
+        with self.assertRaises(InvalidAuth):
+            await make_smud().async_check_login_response(session, login_response)  # type: ignore[arg-type]
+        self.assertEqual([], session.requests)
+
+    async def test_single_account_passthrough(self) -> None:
+        """A login that does not land on the selection page posts nothing."""
+        session = MockSession({})
+        login_response = FakeResponse(url="https://myaccount.smud.org/manage/dashboard", text="<html></html>")
+        await make_smud().async_check_login_response(session, login_response)  # type: ignore[arg-type]
+        self.assertEqual([], session.requests)
+
+    async def test_multi_account_posts_first_account(self) -> None:
+        """The selection page is submitted with the first account and the form's own fields."""
+        session = MockSession({ACCOUNT_SELECTION_URL: FakeResponse(url="https://myaccount.smud.org/manage/dashboard")})
+        for path in ("/signin/accountselection", "/signin/accountselection/", "/SignIn/AccountSelection"):
+            with self.subTest(path=path):
+                session.requests.clear()
+                login_response = FakeResponse(url=f"https://myaccount.smud.org{path}", text=ACCOUNT_SELECTION_HTML)
+                with self.assertLogs("opower.utilities.smud", level="INFO") as logs:
+                    await make_smud().async_check_login_response(session, login_response)  # type: ignore[arg-type]
+                self.assertIn("ending in 2233", logs.output[0])
+                self.assertEqual(1, len(session.requests))
+                request = session.requests[0]
+                self.assertEqual("POST", request["method"])
+                self.assertEqual(ACCOUNT_SELECTION_URL, request["url"])
+                self.assertEqual(
+                    {
+                        "__RequestVerificationToken": "TOKEN",
+                        "SelectedAccountNumber": "1111222233",
+                        "SelectedAccountType": "Residential",
+                        "Continue": "Continue",
+                    },
+                    request["data"],
+                )
+
+    async def test_account_without_type(self) -> None:
+        """SelectedAccountType keeps the form's value when the account has no type."""
+        html = (
+            '<form action="/signin/accountselection"><input name="SelectedAccountType" value="X"/></form>'
+            '<div data-account-number="1111222233"></div>'
+        )
+        session = MockSession({ACCOUNT_SELECTION_URL: FakeResponse(url="https://myaccount.smud.org/manage/dashboard")})
+        await make_smud().async_select_account(session, html)  # type: ignore[arg-type]
+        self.assertEqual({"SelectedAccountType": "X", "SelectedAccountNumber": "1111222233"}, session.requests[0]["data"])
+
+    async def test_rejected_selection(self) -> None:
+        """Landing back on a sign-in page after the POST raises CannotConnect."""
+        for final_url in (ACCOUNT_SELECTION_URL, "https://myaccount.smud.org/signin"):
+            with self.subTest(final_url=final_url):
+                session = MockSession({ACCOUNT_SELECTION_URL: FakeResponse(url=final_url)})
+                with self.assertRaisesRegex(CannotConnect, "did not accept"):
+                    await make_smud().async_select_account(session, ACCOUNT_SELECTION_HTML)  # type: ignore[arg-type]
+
+    async def test_unparsable_selection_page(self) -> None:
+        """A selection page without the form or without accounts raises CannotConnect without posting."""
+        for html in (
+            '<div data-account-number="1111222233"></div>',
+            '<form action="/signin/accountselection"><input name="a" value="1"/></form>',
+        ):
+            with self.subTest(html=html):
+                session = MockSession({})
+                with self.assertRaisesRegex(CannotConnect, "Could not parse"):
+                    await make_smud().async_select_account(session, html)  # type: ignore[arg-type]
+                self.assertEqual([], session.requests)
+
+
+class TestSMUDGetOktaUrl(unittest.TestCase):
+    """Test get_okta_url_from_response_redirect."""
+
+    ENERGY_USAGE_URL = "https://myaccount.smud.org/manage/opowerresidential/energyusage"
+    OKTA_TARGET = "https://smud.okta.com/app/smud_opower_1/abc/sso/saml?RelayState=x"
+
+    def test_okta_redirect(self) -> None:
+        """The redirectUrl is read from the last intermediate (Okta sessionCookieRedirect) hop."""
+        okta_hop = f"https://smud.okta.com/login/sessionCookieRedirect?token=t&redirectUrl={URL(self.OKTA_TARGET)!s}"
+        response = FakeResponse(
+            url=self.OKTA_TARGET,
+            history=(FakeResponse(url=self.ENERGY_USAGE_URL), FakeResponse(url=str(URL(okta_hop)))),
+        )
+        self.assertEqual(self.OKTA_TARGET, SMUD.get_okta_url_from_response_redirect(response))  # type: ignore[arg-type]
+
+    def test_no_redirect(self) -> None:
+        """No redirect at all raises CannotConnect naming where the request ended."""
+        response = FakeResponse(url=self.ENERGY_USAGE_URL)
+        with self.assertRaisesRegex(CannotConnect, "did not redirect to Okta, it ended at /manage/opowerresidential"):
+            SMUD.get_okta_url_from_response_redirect(response)  # type: ignore[arg-type]
+
+    def test_redirect_to_signin(self) -> None:
+        """A redirect back to sign-in raises CannotConnect naming the final path, not the requested one."""
+        response = FakeResponse(
+            url="https://myaccount.smud.org/signin",
+            history=(FakeResponse(url=self.ENERGY_USAGE_URL),),
+        )
+        with self.assertRaisesRegex(CannotConnect, "redirected to /signin instead of Okta"):
+            SMUD.get_okta_url_from_response_redirect(response)  # type: ignore[arg-type]

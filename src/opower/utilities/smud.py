@@ -32,6 +32,7 @@ from yarl import URL
 from ..const import USER_AGENT
 from ..exceptions import CannotConnect, InvalidAuth
 from .base import UtilityBase
+from .helpers import Form
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,27 +102,49 @@ class SMUDOktaResponseSamlResponseValueParser(HTMLParser):
             self.saml_response = next((value for name, value in attrs if name == "value"), None)
 
 
+SMUD_HOST = "myaccount.smud.org"
+SMUD_ACCOUNT_SELECTION_PATH = "/signin/accountselection"
+
+
+def is_smud_account_selection_url(url: URL) -> bool:
+    """Return whether a URL points at SMUD's account selection page (relative URLs included)."""
+    return url.host in (None, SMUD_HOST) and url.path.rstrip("/").lower() == SMUD_ACCOUNT_SELECTION_PATH
+
+
 class SMUDAccountSelectionParser(HTMLParser):
-    """HTML parser for the account selection page SMUD shows when a login has several accounts."""
+    """HTML parser for the account selection page SMUD shows when a login has several accounts.
+
+    Only the first form posting to /signin/accountselection is collected, and its inputs
+    are filtered the way a browser would submit them (see helpers.Form).
+    """
 
     def __init__(self) -> None:
         """Initialize."""
         super().__init__()
-        self.form_action: str | None = None
-        self.form_fields: dict[str, str] = {}
+        self.form: Form | None = None
         self.accounts: list[tuple[str, str | None]] = []
         self._in_select_form = False
+
+    @property
+    def form_action(self) -> str | None:
+        """Return the action of the account selection form, if one was found."""
+        return self.form.action if self.form else None
+
+    @property
+    def form_fields(self) -> dict[str, str]:
+        """Return the fields a browser would submit with the account selection form."""
+        return dict(self.form.inputs) if self.form else {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         """Collect the account selection form fields and the listed account numbers."""
         attr_map = dict(attrs)
         if tag == "form":
-            action = attr_map.get("action") or ""
-            self._in_select_form = URL(action).path.lower() == "/signin/accountselection"
-            if self._in_select_form and self.form_action is None:
-                self.form_action = action
-        elif tag == "input" and self._in_select_form and attr_map.get("name"):
-            self.form_fields[str(attr_map["name"])] = attr_map.get("value") or ""
+            # Only the first matching form is used, so a second one cannot mix in its fields.
+            self._in_select_form = self.form is None and self._is_select_form_action(attr_map.get("action"))
+            if self._in_select_form:
+                self.form = Form(attr_map.get("action"))
+        elif tag == "input" and self._in_select_form and self.form is not None:
+            self.form.add_input(attr_map)
         number = attr_map.get("data-account-number")
         if number and all(known != number for known, _ in self.accounts):
             self.accounts.append((number, attr_map.get("data-account-type")))
@@ -130,6 +153,16 @@ class SMUDAccountSelectionParser(HTMLParser):
         """Track leaving a form."""
         if tag == "form":
             self._in_select_form = False
+
+    @staticmethod
+    def _is_select_form_action(action: str | None) -> bool:
+        if not action:
+            return False
+        try:
+            return is_smud_account_selection_url(URL(action))
+        except ValueError:
+            # A malformed action, likely on an unrelated form.
+            return False
 
 
 class SMUD(UtilityBase):
@@ -322,19 +355,21 @@ class SMUD(UtilityBase):
 
         # Logins with more than one account land on an account selection page.
         # Until an account is selected, the energy usage page redirects back to sign-in.
-        if login_response.url.path.lower() == "/signin/accountselection":
+        if is_smud_account_selection_url(login_response.url):
             await self.async_select_account(session, login_response_body)
 
     async def async_select_account(self, session: ClientSession, account_selection_html: str) -> None:
         """Select an account on SMUD's account selection page (the first listed one)."""
         parser = SMUDAccountSelectionParser()
         parser.feed(account_selection_html)
+        parser.close()
         if not parser.form_action or not parser.accounts:
             raise CannotConnect("Could not parse the SMUD account selection page")
 
         account_number, account_type = parser.accounts[0]
-        _LOGGER.debug(
-            "SMUD login has %d accounts, selecting the account ending in %s",
+        # INFO so that users with several accounts can see why only one account's data is imported.
+        _LOGGER.info(
+            "SMUD login has %d accounts, selecting the first listed account, ending in %s",
             len(parser.accounts),
             account_number[-4:],
         )
@@ -344,17 +379,18 @@ class SMUD(UtilityBase):
         if account_type:
             data["SelectedAccountType"] = account_type
 
-        selection_response = await session.post(
-            URL("https://myaccount.smud.org/").join(URL(parser.form_action)),
+        async with session.post(
+            str(URL(f"https://{SMUD_HOST}/").join(URL(parser.form_action))),
             data=data,
             headers={"User-Agent": USER_AGENT},
             raise_for_status=True,
-        )
+        ) as selection_response:
+            await self.log_response(selection_response, session)
+            selection_path = selection_response.url.path
 
-        await self.log_response(selection_response, session)
-
-        if selection_response.url.path.lower().startswith("/signin"):
-            raise CannotConnect("SMUD did not accept the account selection")
+        # A rejected selection lands back on a sign-in page (the selection page itself or the login).
+        if selection_path.lower().startswith("/signin"):
+            raise CannotConnect(f"SMUD did not accept the account selection, it redirected to {selection_path}")
 
     @staticmethod
     def get_okta_url_from_response_redirect(energyusage_response: ClientResponse) -> str:
@@ -363,17 +399,19 @@ class SMUD(UtilityBase):
         #   ?token=20111...6QJMn
         #   &redirectUrl=https://smud.okta.com/app/sacramentomunicipalutilitydistrict_opower_1/exk2i...cF0x7/sso/saml
         #       ?RelayState=https://smud.opower.com/ei/app/myEnergyUse
+        # history holds the intermediate responses only: its last entry is the Okta
+        # sessionCookieRedirect hop above, while response.url is where the redirects ended.
         if not energyusage_response.history:
-            raise CannotConnect("SMUD energy usage page did not redirect to Okta")
+            raise CannotConnect(
+                f"SMUD energy usage page did not redirect to Okta, it ended at {energyusage_response.url.path}"
+            )
 
         energyUsageResponseRedirectedFinalUrl = energyusage_response.history[-1].url
 
         query_parts = parse_qs(energyUsageResponseRedirectedFinalUrl.query_string)
 
         if "redirectUrl" not in query_parts:
-            raise CannotConnect(
-                f"SMUD energy usage page redirected to {energyUsageResponseRedirectedFinalUrl.path} instead of Okta"
-            )
+            raise CannotConnect(f"SMUD energy usage page redirected to {energyusage_response.url.path} instead of Okta")
 
         return str(query_parts["redirectUrl"][0])
 
