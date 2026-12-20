@@ -129,7 +129,7 @@ ACCOUNT_SELECTION_HTML = """
   <input name="Cancel" type="submit" value="Cancel"/>
   <input name="Reset" type="reset" value="Reset"/>
   <button type="button" data-account-number="1111222233" data-account-type="Residential">Home</button>
-  <button type="button" data-account-number="4444555566" data-account-type="Commercial">Shop</button>
+  <button type="button" data-account-number="4444555566" data-account-type="Residential">Old home</button>
 </form>
 </body></html>
 """
@@ -169,7 +169,7 @@ class TestSMUDAccountSelectionParser(unittest.TestCase):
         parser = self.parse(ACCOUNT_SELECTION_HTML + '<a data-account-number="1111222233">again</a>')
         self.assertEqual("/signin/accountselection", parser.form_action)
         self.assertEqual(
-            [("1111222233", "Residential"), ("4444555566", "Commercial")],
+            [("1111222233", "Residential"), ("4444555566", "Residential")],
             parser.accounts,
         )
 

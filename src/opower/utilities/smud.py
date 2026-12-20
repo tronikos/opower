@@ -367,9 +367,10 @@ class SMUD(UtilityBase):
             raise CannotConnect("Could not parse the SMUD account selection page")
 
         account_number, account_type = parser.accounts[0]
-        # INFO so that users with several accounts can see why only one account's data is imported.
+        # INFO so that users with several accounts can see which one was selected.
+        # NB: this is SMUD's account number; Opower identifies the account by its own, different number.
         _LOGGER.info(
-            "SMUD login has %d accounts, selecting the first listed account, ending in %s",
+            "SMUD login has %d accounts, selecting the first listed, SMUD account number ending in %s",
             len(parser.accounts),
             account_number[-4:],
         )
