@@ -35,6 +35,7 @@ from opower import (
 )
 from opower.exceptions import ApiException, InvalidAuth
 from opower.opower import Customer, _jwt_expiration, _to_cost_read
+from opower.utilities.aepbase import AEPLoginParser
 from opower.utilities.pge import PGE, _aura_community_action_execute
 from tests.mock_http import MockResponse
 
@@ -5208,3 +5209,51 @@ async def test_realtime_usage_does_not_fallback_on_relogin_cannot_connect(monkey
 
     assert len(calls) == 2
     assert session.requests == []
+
+
+_AEP_TWO_LOGIN_FORMS_HTML = """
+<form method="post" action="./" id="form1">
+<input type="hidden" name="__VIEWSTATE" value="vs" />
+<input type="hidden" name="__EVENTVALIDATION" value="ev" />
+<input name="ctl00$ctl04$SiteSearchInput" type="text" />
+<input name="ctl00$ctl05$ctl05$ctl00$TbUserID$ctl05_ctl05_ctl00_TbUserID" type="text" />
+<input name="ctl00$ctl05$ctl05$ctl00$TbPassword$ctl05_ctl05_ctl00_TbPassword" type="password" />
+<input name="ctl00$ctl05$ctl05$ctl00$CbRememberUserID$ctl05_ctl05_ctl00_CbRememberUserID" type="checkbox" />
+<input type="submit" name="ctl00$ctl05$ctl05$ctl00$BtnLogin" value="GO" />
+<input name="ctl00$cphContentMain$ctl00$ctl01$TbUserID$cphContentMain_ctl00_ctl01_TbUserID" type="text" />
+<input name="ctl00$cphContentMain$ctl00$ctl01$TbPassword$cphContentMain_ctl00_ctl01_TbPassword" type="password" />
+<input name="ctl00$cphContentMain$ctl00$ctl01$CbRememberUserID$cphContentMain_ctl00_ctl01_CbRememberUserID" type="checkbox" />
+<input type="submit" name="ctl00$cphContentMain$ctl00$ctl01$BtnLogin" value="Log in" />
+</form>
+"""
+
+
+def test_aep_login_posts_only_the_main_login_form() -> None:
+    """With a header login and a main login on the page, only the main one is posted."""
+    parser = AEPLoginParser("user@example.com", "secret")
+    parser.feed(_AEP_TWO_LOGIN_FORMS_HTML)
+
+    data = parser.form_data()
+
+    assert data["ctl00$cphContentMain$ctl00$ctl01$TbUserID$cphContentMain_ctl00_ctl01_TbUserID"] == "user@example.com"
+    assert data["ctl00$cphContentMain$ctl00$ctl01$TbPassword$cphContentMain_ctl00_ctl01_TbPassword"] == "secret"
+    assert data["ctl00$cphContentMain$ctl00$ctl01$BtnLogin"] == "Log in"
+    assert not [name for name in data if "ctl05" in name]
+    assert [name for name in data if name.endswith("$BtnLogin")] == ["ctl00$cphContentMain$ctl00$ctl01$BtnLogin"]
+    assert data["__VIEWSTATE"] == "vs"
+    assert data["__EVENTVALIDATION"] == "ev"
+    assert "ctl00$ctl04$SiteSearchInput" in data
+
+
+def test_aep_login_single_login_form_is_unchanged() -> None:
+    """A page with one login form is posted exactly as parsed."""
+    parser = AEPLoginParser("user@example.com", "secret")
+    parser.feed(
+        '<input type="hidden" name="__VIEWSTATE" value="vs" />'
+        '<input name="ctl00$ctl05$ctl05$ctl00$TbUserID$ctl05_ctl05_ctl00_TbUserID" type="text" />'
+        '<input name="ctl00$ctl05$ctl05$ctl00$TbPassword$ctl05_ctl05_ctl00_TbPassword" type="password" />'
+        '<input type="submit" name="ctl00$ctl05$ctl05$ctl00$BtnLogin" value="GO" />'
+    )
+
+    assert parser.form_data() == parser.inputs
+    assert parser.inputs["ctl00$ctl05$ctl05$ctl00$TbUserID$ctl05_ctl05_ctl00_TbUserID"] == "user@example.com"

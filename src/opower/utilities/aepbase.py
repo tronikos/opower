@@ -19,6 +19,11 @@ _LOGGER = logging.getLogger(__name__)
 _VALID_TOKEN_ATTEMPTS = 5
 _VALID_TOKEN_RETRY_DELAY = 2
 
+# A field of an ASP.NET login control, e.g. "ctl00$cphContentMain$ctl00$ctl01$BtnLogin" or
+# "ctl00$cphContentMain$ctl00$ctl01$TbUserID$cphContentMain_ctl00_ctl01_TbUserID"; "prefix" names the control.
+_LOGIN_FIELD_RE = re.compile(r"^(?P<prefix>.*?)\$(?:TbUserID|TbPassword|CbRememberUserID|BtnLogin)(?:\$.*)?$")
+_MAIN_LOGIN_FORM = "cphContentMain"
+
 
 class AEPLoginParser(HTMLParser):
     """HTML parser to extract login input fields."""
@@ -47,6 +52,28 @@ class AEPLoginParser(HTMLParser):
                 value = self.password
                 self.password_field_found = True
             self.inputs[name] = value
+
+    def form_data(self) -> dict[str, str]:
+        """Return the POST data for a single login form.
+
+        The usage page can hold more than one login control inside its one ASP.NET
+        form (the page's own login and a header pop-out login). Posting the fields of
+        both, with both submit buttons, makes ASP.NET act on the last button, so the
+        main login never runs. Keep only one control's login fields, preferring the
+        one in the main content area.
+        """
+        prefixes: list[str] = []
+        for name in self.inputs:
+            if (match := _LOGIN_FIELD_RE.match(name)) and match["prefix"] not in prefixes:
+                prefixes.append(match["prefix"])
+        if len(prefixes) <= 1:
+            return dict(self.inputs)
+        keep = next((p for p in prefixes if _MAIN_LOGIN_FORM in p), prefixes[0])
+        return {
+            name: value
+            for name, value in self.inputs.items()
+            if not ((match := _LOGIN_FIELD_RE.match(name)) and match["prefix"] != keep)
+        }
 
 
 class AEPBase(ABC):
@@ -114,7 +141,7 @@ class AEPBase(ABC):
                 "Referer": usage_url,
             },
             raise_for_status=True,
-            data=login_parser.inputs,
+            data=login_parser.form_data(),
         ) as resp:
             html = await resp.text()
 
