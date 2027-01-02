@@ -131,6 +131,7 @@ class AEPBase(ABC):
         ) as resp:
             text = await resp.text()
             login_parser.feed(text)
+            login_parser.close()
 
         # Post the login page with the user credentials
         async with session.post(
