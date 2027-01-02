@@ -3389,8 +3389,8 @@ async def test_realtime_usage_reads_surface_api_errors() -> None:
 
 
 @pytest.mark.asyncio
-async def test_realtime_usage_reads_require_a_meter() -> None:
-    """An account with no meters cannot serve realtime reads."""
+async def test_realtime_usage_reads_return_empty_when_no_meters() -> None:
+    """An account with no realtime meters returns an empty list."""
     session = _FakeSession({"/meters": {"MAID": "1000000002", "meters_ids": []}})
     account = Account(
         customer=Customer(uuid=_CUSTOMER_UUID),
@@ -3401,8 +3401,8 @@ async def test_realtime_usage_reads_require_a_meter() -> None:
         read_resolution=ReadResolution.QUARTER_HOUR,
     )
 
-    with pytest.raises(CannotConnect):
-        await _pge(session).async_get_realtime_usage_reads(account)
+    assert await _pge(session).async_get_realtime_usage_reads(account) == []
+    assert len(session.requests) == 1
 
 
 def _realtime_account() -> Account:

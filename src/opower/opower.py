@@ -1660,7 +1660,8 @@ class Opower:
         """Get recent legacy REST usage from the account's first meter."""
         meters = await self._async_get_meters(account)
         if not meters:
-            raise CannotConnect(f"No meters found for account {account.id}")
+            _LOGGER.debug("No meters found for account %s", account.id)
+            return []
         meter = meters[0]
 
         url = (
