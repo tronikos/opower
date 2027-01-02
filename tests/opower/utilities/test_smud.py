@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ from opower.exceptions import CannotConnect, InvalidAuth
 from opower.utilities.smud import (
     SMUD,
     SMUD_ENERGY_USAGE_URL,
+    SMUD_IDCS_HOST,
     SMUDAccount,
     SMUDAccountSelectionParser,
     SMUDLoginParser,
@@ -140,6 +142,12 @@ ACCOUNT_SELECTION_URL = "https://myaccount.smud.org/signin/accountselection"
 OKTA_TARGET = "https://smud.okta.com/app/smud_opower_1/abc/sso/saml?RelayState=x"
 FEATURE_UNAVAILABLE_URL = "https://myaccount.smud.org/manage/user/featureunavailable"
 DASHBOARD_URL = "https://myaccount.smud.org/manage/dashboard"
+LOGIN_URL = "https://myaccount.smud.org/"
+SSO_TRANSITION_URL = "https://myaccount.smud.org/signin/ssotransition"
+IDCS_SSO_URL = f"https://{SMUD_IDCS_HOST}/fed/v1/sp/sso"
+IDCS_LOGIN_URL = f"https://{SMUD_IDCS_HOST}/sso/v1/user/login"
+CUSTOMERS_URL = "https://smud.opower.com/ei/edge/apis/multi-account-v1/cws/smud/customers"
+LOGIN_HOSTS = ("myaccount.smud.org", "smud.okta.com", SMUD_IDCS_HOST, "smud.opower.com")
 
 
 class FakeResponse(MockResponse):
@@ -150,6 +158,11 @@ class FakeResponse(MockResponse):
         super().__init__(real_url=url, **kwargs)
         self.url = URL(url)
         self.history = history
+
+    def __await__(self) -> Generator[None, None, "FakeResponse"]:
+        """Support `await session.get(...)` besides `async with`."""
+        return self
+        yield
 
 
 def okta_redirect() -> "FakeResponse":
@@ -168,6 +181,8 @@ def feature_unavailable() -> "FakeResponse":
 
 class SequenceSession(MockSession):
     """MockSession that serves a URL's responses in order, for URLs requested more than once."""
+
+    cookie_jar: aiohttp.CookieJar
 
     def __init__(self, responses: dict[str, list[FakeResponse]]) -> None:
         """Serve each URL's responses in order."""
@@ -244,8 +259,9 @@ class TestSMUDAccountSelectionParser(unittest.TestCase):
                 self.assertEqual({"a": "1"}, parser.form_fields)
 
     def test_ignores_other_hosts_and_malformed_actions(self) -> None:
-        """Forms posting elsewhere, or with an unparsable action, are not the selection form."""
+        """Forms posting elsewhere, over plain http, or with an unparsable action, are not the selection form."""
         for action in (
+            "http://myaccount.smud.org/signin/accountselection",
             "https://evil.example.com/signin/accountselection",
             "http://[invalid/signin/accountselection",
             "",
@@ -425,7 +441,9 @@ class TestSMUDAccountSelection(unittest.IsolatedAsyncioTestCase):
             {ACCOUNT_SELECTION_URL: [FakeResponse(url=DASHBOARD_URL)], SMUD_ENERGY_USAGE_URL: [okta_redirect()]}
         )
         smud = make_smud()
-        okta_url = await smud.async_select_account(session, ACCOUNT_SELECTION_HTML, "4444555566")  # type: ignore[arg-type]
+        # The INFO hint about choosing an account is for users who have not chosen one.
+        with self.assertNoLogs("opower.utilities.smud", level="INFO"):
+            okta_url = await smud.async_select_account(session, ACCOUNT_SELECTION_HTML, "4444555566")  # type: ignore[arg-type]
         self.assertEqual(OKTA_TARGET, okta_url)
         self.assertEqual(["4444555566"], session.posted_accounts())
         self.assertEqual(SMUDAccount("4444555566", "Residential"), smud.selected_account)
@@ -458,6 +476,74 @@ class TestSMUDAccountSelection(unittest.IsolatedAsyncioTestCase):
         login_response = FakeResponse(url=ACCOUNT_SELECTION_URL, text=ACCOUNT_SELECTION_HTML)
         await make_smud().async_check_login_response(session, login_response, "4444555566")  # type: ignore[arg-type]
         self.assertEqual(["4444555566"], session.posted_accounts())
+
+
+class TestSMUDExistingCookies(unittest.IsolatedAsyncioTestCase):
+    """Test when async_login reuses the cookies already in the session."""
+
+    HOME = "1111222233"
+    OLD_HOME = "4444555566"
+
+    def make_session(self) -> SequenceSession:
+        """Return a session with valid cookies of an earlier login, serving the cookie check and one full login."""
+        session = SequenceSession(
+            {
+                CUSTOMERS_URL: [FakeResponse(url=CUSTOMERS_URL)],
+                LOGIN_URL: [
+                    FakeResponse(url=LOGIN_URL, text='<input name="__RequestVerificationToken" value="TOKEN"/>'),
+                    FakeResponse(url=ACCOUNT_SELECTION_URL, text=ACCOUNT_SELECTION_HTML),
+                ],
+                ACCOUNT_SELECTION_URL: [FakeResponse(url=DASHBOARD_URL)],
+                SMUD_ENERGY_USAGE_URL: [okta_redirect()],
+                OKTA_TARGET: [FakeResponse(url=OKTA_TARGET, text='<input name="SAMLResponse" value="SAML"/>')],
+                SSO_TRANSITION_URL: [FakeResponse(url=SSO_TRANSITION_URL)],
+                IDCS_SSO_URL: [FakeResponse(url=IDCS_SSO_URL, text='<input name="OCIS_REQ_SP" value="OCIS"/>')],
+                IDCS_LOGIN_URL: [FakeResponse(url="https://smud.opower.com/ei/app/myEnergyUse")],
+            }
+        )
+        session.cookie_jar = aiohttp.CookieJar()
+        for host in (*LOGIN_HOSTS, "example.com"):
+            session.cookie_jar.update_cookies({"session": "old"}, URL(f"https://{host}/"))
+        return session
+
+    def cookie_hosts(self, session: SequenceSession) -> set[str]:
+        """Return the hosts the session still has cookies for."""
+        return {cookie["domain"] for cookie in session.cookie_jar}
+
+    async def login(self, smud: SMUD, session: SequenceSession, login_data: dict[str, Any]) -> None:
+        """Log in with the given login_data."""
+        await smud.async_login(session, "user", "password", login_data)  # type: ignore[arg-type]
+
+    async def test_reused_without_a_choice(self) -> None:
+        """Without an account number, valid cookies are reused."""
+        session = self.make_session()
+        await self.login(make_smud(), session, {})
+        self.assertEqual([CUSTOMERS_URL], [r["url"] for r in session.requests])
+
+    async def test_reused_for_the_selected_account(self) -> None:
+        """Valid cookies are reused when this instance already selected the requested account."""
+        session = self.make_session()
+        smud = make_smud()
+        smud.selected_account = SMUDAccount(self.HOME, "Residential")
+        await self.login(smud, session, {"account_number": int(self.HOME)})
+        self.assertEqual([CUSTOMERS_URL], [r["url"] for r in session.requests])
+        self.assertEqual({*LOGIN_HOSTS, "example.com"}, self.cookie_hosts(session))
+
+    async def test_not_reused_for_another_account(self) -> None:
+        """Requesting an account this instance did not select clears the login's cookies and logs in again."""
+        for selected in (None, SMUDAccount(self.HOME, "Residential")):
+            with self.subTest(selected=selected):
+                session = self.make_session()
+                smud = make_smud()
+                smud.selected_account = selected
+                await self.login(smud, session, {"account_number": self.OLD_HOME})
+                urls = [r["url"] for r in session.requests]
+                self.assertNotIn(CUSTOMERS_URL, urls)
+                self.assertEqual(IDCS_LOGIN_URL, urls[-1])
+                self.assertEqual(SMUDAccount(self.OLD_HOME, "Residential"), smud.selected_account)
+                self.assertEqual(2, len(smud.accounts))
+                # Cookies of other sites sharing the session are kept.
+                self.assertEqual({"example.com"}, self.cookie_hosts(session))
 
 
 class TestSMUDGetOktaUrl(unittest.TestCase):

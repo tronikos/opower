@@ -115,6 +115,9 @@ SMUD_ENERGY_USAGE_URL = f"https://{SMUD_HOST}/manage/opowerresidential/energyusa
 SMUD_FEATURE_UNAVAILABLE_PATH = "/manage/user/featureunavailable"
 # login_data key holding the SMUD account number to select.
 LOGIN_DATA_ACCOUNT_NUMBER = "account_number"
+SMUD_IDCS_HOST = "idcs-8d184356671642c58ea38b42e6420ed2.identity.oraclecloud.com"
+# Cookies of these domains (and their subdomains) tie the session to the selected account.
+SMUD_LOGIN_COOKIE_DOMAINS = ("smud.org", "smud.okta.com", SMUD_IDCS_HOST, "opower.com")
 
 
 class SMUDAccount(NamedTuple):
@@ -125,8 +128,12 @@ class SMUDAccount(NamedTuple):
 
 
 def is_smud_account_selection_url(url: URL) -> bool:
-    """Return whether a URL points at SMUD's account selection page (relative URLs included)."""
-    return url.host in (None, SMUD_HOST) and url.path.rstrip("/").lower() == SMUD_ACCOUNT_SELECTION_PATH
+    """Return whether a URL points at SMUD's account selection page (relative URLs included, plain http excluded)."""
+    return (
+        url.scheme in ("", "https")
+        and url.host in (None, SMUD_HOST)
+        and url.path.rstrip("/").lower() == SMUD_ACCOUNT_SELECTION_PATH
+    )
 
 
 class SMUDAccountSelectionParser(HTMLParser):
@@ -218,6 +225,14 @@ class SMUD(UtilityBase):
         login_data: dict[str, Any],
     ) -> None:
         """Login to the utility website and authorize opower."""
+        account_number = str(login_data.get(LOGIN_DATA_ACCOUNT_NUMBER) or "").strip() or None
+
+        # The session may be shared and still be logged in with another account. Unless this instance
+        # selected the requested one, start over, since the early return below would keep serving the other.
+        if account_number is not None and (self.selected_account is None or self.selected_account.number != account_number):
+            for domain in SMUD_LOGIN_COOKIE_DOMAINS:
+                session.cookie_jar.clear_domain(domain)
+
         # If we already have a cookie, return early if it is valid.
         if len(session.cookie_jar.filter_cookies(URL("https://smud.opower.com/ei"))) > 0:
             try:
@@ -267,9 +282,7 @@ class SMUD(UtilityBase):
 
         await self.log_response(login_response, session)
 
-        okta_login_2_url = await self.async_check_login_response(
-            session, login_response, str(login_data.get(LOGIN_DATA_ACCOUNT_NUMBER) or "").strip() or None
-        )
+        okta_login_2_url = await self.async_check_login_response(session, login_response, account_number)
 
         _LOGGER.debug("Fetching second OKTA login page: %s", okta_login_2_url)
 
@@ -307,7 +320,7 @@ class SMUD(UtilityBase):
         await self.log_response(smud_ssotransition_response, session)
 
         # This is the action of the #appForm form in the smud_okta_response HTML.
-        opower_sso_url = "https://idcs-8d184356671642c58ea38b42e6420ed2.identity.oraclecloud.com/fed/v1/sp/sso"
+        opower_sso_url = f"https://{SMUD_IDCS_HOST}/fed/v1/sp/sso"
 
         _LOGGER.debug("POSTing opower sso page with SAMLResponse: %s", opower_sso_url)
 
@@ -326,9 +339,7 @@ class SMUD(UtilityBase):
         login_parser.feed(await opower_sso_response.text())
         ocis_req_sp = login_parser.ocis_req_sp
 
-        identity_oraclecloud_login_url = (
-            "https://idcs-8d184356671642c58ea38b42e6420ed2.identity.oraclecloud.com/sso/v1/user/login"
-        )
+        identity_oraclecloud_login_url = f"https://{SMUD_IDCS_HOST}/sso/v1/user/login"
 
         _LOGGER.debug(
             "POSTing opower sso login page with OCIS_REQ_SP: %s",
@@ -407,15 +418,23 @@ class SMUD(UtilityBase):
             okta_url = await self.async_open_energy_usage(session)
             if okta_url is not None:
                 self.selected_account = account
-                # INFO so that users with several accounts can see which one is imported and how to change it.
                 # NB: these are SMUD's account numbers; Opower identifies the account by its own, different number.
-                _LOGGER.info(
-                    "SMUD login has accounts ending in %s, using the account ending in %s; "
-                    "set login_data[%r] to the SMUD account number to choose another",
-                    ", ".join(listed.number[-4:] for listed in self.accounts),
-                    account.number[-4:],
-                    LOGIN_DATA_ACCOUNT_NUMBER,
-                )
+                listed_numbers = ", ".join(listed.number[-4:] for listed in self.accounts)
+                if account_number is None:
+                    # INFO so that users with several accounts can see which one is imported and how to change it.
+                    _LOGGER.info(
+                        "SMUD login has accounts ending in %s, using the account ending in %s; "
+                        "set login_data[%r] to the SMUD account number to choose another",
+                        listed_numbers,
+                        account.number[-4:],
+                        LOGIN_DATA_ACCOUNT_NUMBER,
+                    )
+                else:
+                    _LOGGER.debug(
+                        "SMUD login has accounts ending in %s, using the chosen account ending in %s",
+                        listed_numbers,
+                        account.number[-4:],
+                    )
                 return okta_url
             _LOGGER.info("SMUD account ending in %s has no energy usage page (e.g. a closed account)", account.number[-4:])
 
